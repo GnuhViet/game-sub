@@ -54,6 +54,7 @@ DEFAULTS = {
                                                       # (rê chuột vào; đang khóa thì giữ phím mở khóa) / always / off
     "unlock_key": "Alt",                            # đang khóa: giữ phím/tổ hợp này (vd Alt, Ctrl+Shift, Mouse4) thì overlay nhận chuột; "" = tắt
     "check_updates": False,                           # khởi động: hỏi GitHub có bản mới không (báo ở khay); mặc định tắt
+    "history_geom": None,                             # vị trí / cỡ bảng Lịch sử [x, y, w, h]
     "run_as_admin": False,                            # game chạy quyền admin -> GameSub cũng phải admin thì hotkey/giữ phím mới tới
     "toolbar": ["history", "pause", "translate", "rescan", "clear", "scan", "region", "show_region", "subs", "glossary", "vocab", "lock"],
     "toolbar_known": [],                              # nút toolbar đã có lúc lưu cài đặt: nút mới ra sau đó tự hiện (bỏ tick rồi thì thôi)

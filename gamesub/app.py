@@ -9,13 +9,14 @@ from .db import DB
 from .matcher import SubIndex
 from .translator import Translator
 from .dictionary import Dictionaries, online_lookup, google_lookup
-from .textnorm import norm, WORD_RE, has_text
+from .textnorm import norm, WORD_RE, has_text, split_sentences
 from .spacing import Spacer
 from .capture import CaptureWorker
 from .hotkeys import Hotkeys
 from .ui_overlay import Overlay, WordPopup
 from .ui_region import RegionSelector, RegionEditor, RegionFlash, to_logical
 from .ui_scan import ScanWindow
+from .ui_history import HistoryWindow
 from . import winapp, updater, __version__
 from .capture import open_sct, grab
 from . import ocr
@@ -62,6 +63,7 @@ class App:
         self.ov.term_spans = self.db.term_spans; self.ov.term_click.connect(self.show_term)
         self.ov.action.connect(self.on_action); self.ov.word_hover.connect(lambda w, p: self._hover_from(None, w, p)); self.ov.word_click.connect(lambda w, p: self._click_from(None, w, p))
         self.scan_win = ScanWindow(cfg); self.scan = {"src": "", "vi": ""}
+        self.hist_win = HistoryWindow(cfg, self); self.hist_win.word_click.connect(self._click_from); self.hist_win.goto.connect(self.goto_line)
         self.sel = None; self._pv_eng = None; self._pv_lock = threading.Lock()      # chế độ sửa vùng + engine OCR thử
         self.flash = []; self.flash_t = QTimer(singleShot=True, interval=3000, timeout=self._flash_off)   # viền "Xem vùng đang chọn"
         self.scan_win.word_hover.connect(lambda w, p: self._hover_from(self.scan, w, p)); self.scan_win.word_click.connect(lambda w, p: self._click_from(self.scan, w, p))
@@ -130,11 +132,15 @@ class App:
             if self.cfg["auto_hide_s"] > 0 and self.ov.isVisible(): self.idle_t.start(int(self.cfg["auto_hide_s"] * 1000))
             return
         if self.cfg["fix_spacing"]: text = self.spacer.fix(text)
-        n = norm(text)
+        n = norm(text); old = self.rline.get(reg)
+        if old is not None and old.get("reg") == reg and self._grown(norm(old["src"]), n):      # câu cũ đọc lúc chữ chưa chạy hết: thay tại chỗ, không thêm câu mới
+            self.rlast[reg] = n; old["src"] = text; old["speaker"] = speaker.strip() or old["speaker"]
+            if not old.get("pending"): self.resolve(old)
+            return
         if self.rlast.get(reg) and fuzz.ratio(n, self.rlast[reg]) >= self.cfg["dedupe_ratio"]: return
         self.rlast[reg] = n; cur = self.history[self.pos] if self.history else None; losers = []
         for ol in {id(v): v for v in self.rline.values()}.values():          # vùng chồng nhau: câu đầy đủ thắng mẩu câu
-            w = self._overlap_winner(n, reg, ol)
+            w = self._overlap_winner(n, reg, ol, text)
             if w == "old": self.rline[reg] = ol; return                        # câu này là mẩu / bản trùng của câu vùng kia
             if w == "new": losers.append(ol)
         self.seq += 1
@@ -149,17 +155,31 @@ class App:
         line["pending"] = True                                  # vùng trên đang hiện: chỉ ghi lịch sử (trước câu đang hiện), chưa dịch
         self.history.insert(max(0, len(self.history) - 1), line); self._trim(cur)
 
+    @staticmethod
+    def _grown(m, n):
+        """n = câu m chạy thêm chữ? (đầu câu giống nhau, dài thêm >= 3 ký tự; ít hơn thì coi là OCR lệch)"""
+        return len(m) >= 4 and len(n) >= len(m) + 3 and fuzz.ratio(m, n[:len(m)]) >= 92
+
     LONGER = 1.2                           # câu dài hơn >= 20% mới thắng câu ưu tiên cao hơn
 
-    def _overlap_winner(self, n, reg, ol):
-        """Câu mới (chuẩn hóa n, vùng reg) và câu ol của vùng khác chồng lên nó: 1 câu nằm gọn trong câu kia?
-        -> "new" / "old" = câu thắng (dài hơn hẳn; dài ngang nhau thì vùng ưu tiên cao hơn), None = không liên quan."""
+    def _overlap_winner(self, n, reg, ol, text):
+        """Câu mới (text, chuẩn hóa n, vùng reg) và câu ol của vùng khác chồng lên nó -> "new" / "old" = câu thắng, None = không liên quan.
+        Cùng khớp 1 câu sub: theo ưu tiên. 1 câu nằm gọn trong câu kia: câu ngắn khớp sub còn câu dài thì không (dính tên) -> câu ngắn;
+        còn lại câu dài hơn hẳn thắng (câu ngắn là mẩu tràn sang), dài ngang nhau thì vùng ưu tiên cao hơn."""
         o = ol.get("reg", 0); regs = self.cfg["regions"]
         if o == reg or not (0 <= o < len(regs) and 0 <= reg < len(regs)) or not overlaps(regs[o], regs[reg]): return None
-        m = norm(ol["src"]); short, long_ = (n, m) if len(n) <= len(m) else (m, n)
-        if not short or fuzz.partial_ratio(short, long_) < self.cfg["dedupe_ratio"]: return None
-        if len(long_) >= len(short) * self.LONGER: return "new" if len(n) > len(m) else "old"
-        return "new" if reg < o else "old"
+        m = norm(ol["src"]); prio = "new" if reg < o else "old"
+        if not n or not m: return None
+        sn, so = (self.index.match(t, self.cfg["fuzzy_threshold"]) if self.cfg["use_subs"] else None for t in (text, ol["src"]))
+        if sn and so and sn.src == so.src: return prio
+        new_long = len(n) > len(m); short, long_ = (m, n) if new_long else (n, m)
+        if fuzz.partial_ratio(short, long_) < self.cfg["dedupe_ratio"]: return None
+        longer, shorter = ("new", "old") if new_long else ("old", "new")
+        if len(long_) < len(short) * self.LONGER: return "new" if sn and not so else "old" if so and not sn else prio
+        if (so if new_long else sn) and not (sn if new_long else so):
+            first = norm(split_sentences(text if new_long else ol["src"])[0])      # phần dư là 1 câu trọn ("Wait!") = thoại, không phải tên
+            if len(first) > len(long_) - len(short) + 2: return shorter
+        return longer
 
     def _show_live(self, line, new=False):
         """Đưa câu đang có trên màn hình game lên overlay (cuối lịch sử)."""
@@ -183,19 +203,20 @@ class App:
         return r.get("name") or (tr("app.dialogue_area") if i == 0 else tr("regions.default_name", n=i + 1))
 
     def resolve(self, line, machine=False):
-        c = self.cfg
-        if not c["translate"] and not machine: line.update(vi="", tag=tr("app.not_translating_source_text_only"), notr=True, alert=False); self.render(line); return
+        c = self.cfg; line["gen"] = gen = line.get("gen", 0) + 1; src = line["src"]     # câu mọc dài / dịch lại: bỏ kết quả của lần gọi cũ
+        if not c["translate"] and not machine: line.update(vi="", tag=tr("app.not_translating_source_text_only"), notr=True, busy=False, alert=False); self.render(line); return
         if c["use_subs"] and not machine:
-            m = self.index.match(line["src"], c["fuzzy_threshold"])
-            if m: line.update(vi=m.vi, tag=tr("app.subtitle_pack_p_match", p=f"{m.score:.0f}"), notr=False, alert=False); self.render(line); return
+            m = self.index.match(src, c["fuzzy_threshold"])
+            if m: line.update(vi=m.vi, tag=tr("app.subtitle_pack_p_match", p=f"{m.score:.0f}"), notr=False, busy=False, alert=False); self.render(line); return
         line.update(tag="", busy=True, notr=False, alert=False); self.render(line)               # không hiện "Đang dịch…"
         i = next((k for k, l in enumerate(self.history) if l is line), len(self.history))
         same = [l for l in self.history[:i] if l.get("reg", 0) == line.get("reg", 0)]          # ngữ cảnh: câu trước của cùng vùng
         ctx = [(l["speaker"], l["src"], l["vi"]) for l in same[-c["context_lines"]:]] if c["context_lines"] else []
-        def partial(t): line["vi"] = t; self.render(line)
-        def done(res): line.update(vi=res[0], tag=self.tr.label(res[1]) + self._note(res[2] if len(res) > 2 else ""), busy=False); self.render(line)
-        def err(e): line.update(tag=tr("app.translation_error_e", e=e), busy=False, alert=True); self.render(line)
-        run(lambda p: self.tr.translate(line["src"], line["speaker"], ctx, p), done, err, partial)
+        def upd(**kw):
+            if line["gen"] == gen: line.update(**kw); self.render(line)
+        def done(res): upd(vi=res[0], tag=self.tr.label(res[1]) + self._note(res[2] if len(res) > 2 else ""), busy=False)
+        run(lambda p: self.tr.translate(src, line["speaker"], ctx, p), done,
+            lambda e: upd(tag=tr("app.translation_error_e", e=e), busy=False, alert=True), lambda t: upd(vi=t))
 
     def _note(self, note):
         """Lý do bỏ qua Gemini (lỗi key/quota…) chỉ báo 1 lần cho mỗi loại; đổi cài đặt thì báo lại."""
@@ -356,19 +377,17 @@ class App:
             if winapp.relaunch_as_admin(): self.quit()
         elif k == "quit": self.quit()
 
-    HISTORY_N = 30                         # lịch sử giữ đúng số câu menu Lịch sử hiện
+    HISTORY_N = 200                        # số câu giữ trong bảng Lịch sử
 
     def show_history(self):
-        """Nút Lịch sử: menu các câu gần nhất (mới nhất trên cùng), bấm = xem lại câu đó; trên cùng là Về câu mới nhất."""
-        h = self.history; last = len(h) - 1
-        if not h: self.ov.pick_from([("", tr("app.history_empty"), "", False)]); return
-        multi = len(active_regions(self.cfg)) > 1
-        rows = [(last, tr("app.history_latest"), "", False), (None, "", "", False)] if self.pos != last else []
-        for i in range(last, -1, -1):
-            l = h[i]; text = (self.region_name(l.get("reg", 0)) + " · " if multi else "") + (l["vi"] or l["src"])
-            rows.append((i, text, l["src"] + ("\n" + l["vi"] if l["vi"] else ""), i == self.pos))
-        k = self.ov.pick_from(rows)
-        if k is not None: self.goto(k)
+        """Nút Lịch sử: mở / đóng bảng các câu đã qua (ui_history.py)."""
+        if self.hist_win.isVisible(): self.hist_win.close()
+        else: self.hist_win.open()
+
+    def goto_line(self, line):
+        """Xem lại 1 câu trên overlay; None = về câu mới nhất."""
+        i = len(self.history) - 1 if line is None else next((k for k, l in enumerate(self.history) if l is line), -1)
+        self.goto(i)
 
     def goto(self, i):
         """Xem câu thứ i trong lịch sử (câu vùng phụ chưa dịch thì dịch lúc này)."""
@@ -530,7 +549,7 @@ class App:
             self.dicts.load(c["dict_files"])
             if self.dicts.errors: QMessageBox.warning(None, tr("app.dictionary"), "\n".join(self.dicts.errors))
         if any(c[k] != old[k] for k in ("gender", "player_name", "name_tokens")): self.rebuild_index()
-        self.ov.apply_style(); self.pop.apply_style(); self.scan_win.apply_style(); self._register_hotkeys(); self.render()
+        self.ov.apply_style(); self.pop.apply_style(); self.scan_win.apply_style(); self.hist_win.apply_style(); self._register_hotkeys(); self.render()
         if c["translate"] != old["translate"] and self.history: self.resolve(self.history[self.pos])
         if c["ui_lang"] != old["ui_lang"] and QMessageBox.question(
                 None, "Game Sub", "Đổi ngôn ngữ cần mở lại app. Mở lại ngay?\nChanging the language requires restarting the app. Restart now?"   # no-i18n: song ngữ
@@ -596,7 +615,7 @@ class App:
         QProcess.startDetached(sys.executable, args); self.quit()
 
     def quit(self):
-        self.cfg.save(); self.worker.stop(); self.tray.hide(); self.q.quit()
+        self.hist_win.close(); self.cfg.save(); self.worker.stop(); self.tray.hide(); self.q.quit()
 
 def main():
     if sys.platform == "win32" and Config()["run_as_admin"] and not winapp.self_elevated() and winapp.relaunch_as_admin(): return

@@ -56,8 +56,9 @@ class RapidOcr:
         try:
             from rapidocr_onnxruntime import RapidOCR; self.new = False
             # mặc định det phóng cạnh NGẮN lên ≥736px (vùng thoại 941x104 -> ~6600x736) và dùng mọi luồng: ~5.4s CPU/lần.
+            # rec_batch_num=1: dòng ngắn khỏi bị đệm dài bằng dòng dài nhất (nhanh thêm ~15%).
             # Không phóng, bỏ cls (chữ game luôn ngang), 2 luồng: ~0.8s CPU/lần, nhanh gấp 4, độ chính xác như cũ.
-            self.eng = RapidOCR(det_limit_type="max", det_limit_side_len=1920, use_cls=False, intra_op_num_threads=2, inter_op_num_threads=1)
+            self.eng = RapidOCR(det_limit_type="max", det_limit_side_len=1920, use_cls=False, rec_batch_num=1, intra_op_num_threads=2, inter_op_num_threads=1)
             return
         except ImportError as e:
             if has_rapidocr(): raise RuntimeError(tr("ocr.rapidocr_is_downloaded_but_failed", e=e)) from None

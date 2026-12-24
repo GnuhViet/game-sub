@@ -17,10 +17,21 @@ def grab(sct, r):
 
 def signature(img):
     """Độ sáng trung bình theo ô ~1/96 bề ngang. Lấy trung bình cả ô (không lấy mẫu điểm) để nét chữ mảnh vẫn được tính."""
-    g = img.mean(axis=2, dtype=np.float32); b = max(1, img.shape[1] // 96)
-    h, w = (g.shape[0] // b) * b or g.shape[0], (g.shape[1] // b) * b or g.shape[1]
-    if b > 1 and g.shape[0] >= b: g = g[:h, :w].reshape(h // b, b, w // b, b).mean(axis=(1, 3))
-    return g
+    H, W = img.shape[:2]; b = max(1, W // 96)
+    if b == 1 or H < b: return img.mean(axis=2, dtype=np.float32)
+    h, w = H // b * b, W // b * b
+    rows = np.add.reduceat(img[:h, :w].reshape(h, -1), np.arange(0, h, b), axis=0, dtype=np.float32)
+    return np.add.reduceat(rows, np.arange(0, w * 3, b * 3), axis=1) / (b * b * 3)
+
+def ink(img):
+    """Chữ ký chỉ của nét chữ trắng: nền game chuyển động phía sau không làm nó đổi, chữ chạy thì có.
+    None = không có gì giống chữ trắng (hoặc nền quá sáng) -> chỉ còn cách so cả ảnh."""
+    m = np.minimum(np.minimum(img[..., 0], img[..., 1]), img[..., 2]) > 170; f = float(m.mean())
+    return signature(np.repeat(m[..., None], 3, axis=2).astype(np.uint8) * 255) if 0.002 < f < 0.3 else None
+
+def same_ink(a, b): return a is not None and b is not None and a.shape == b.shape and int((np.abs(a - b) > 45).sum()) < 2
+
+SOFT_MS = 4000             # nền động, chữ trắng không đổi: thỉnh thoảng mới đọc lại
 
 def changed(a, b, thr):
     """Cả vùng lệch trung bình > thr (đổi cảnh/đổi câu) HOẶC ≥2 ô lệch mạnh (vài ký tự mới hiện: chữ chạy, đoạn cuối câu, câu ngắn).
@@ -29,10 +40,41 @@ def changed(a, b, thr):
     d = np.abs(a - b)
     return float(d.mean()) > thr or int((d > max(8.0, thr * 4)).sum()) >= 2
 
+def _runs(on, gap=2):
+    """Các đoạn True liền nhau (bỏ qua kẽ hở <= gap) -> [(đầu, cuối)]."""
+    out = []
+    for y in np.flatnonzero(on):
+        if out and y - out[-1][1] <= gap: out[-1][1] = int(y) + 1
+        else: out.append([int(y), int(y) + 1])
+    return out
+
+def strip_name(img, r, zone):
+    """Xóa dòng tên nhân vật (chữ VÀNG) nằm trong vùng tên khỏi ảnh của vùng thoại r -> (ảnh, đã xóa?).
+    Cùng chỗ đó có lúc là thoại chữ trắng, nên chỉ xóa khi cả dòng là vàng; dòng lẫn chữ trắng hoặc mảng nền vàng thì giữ nguyên."""
+    if not zone: return img, False
+    x0, y0 = max(0, zone["x"] - r["x"]), max(0, zone["y"] - r["y"])
+    x1, y1 = min(img.shape[1], zone["x"] + zone["w"] - r["x"]), min(img.shape[0], zone["y"] + zone["h"] - r["y"])
+    if x1 - x0 < 8 or y1 - y0 < 8: return img, False
+    c = img[y0:y1, x0:x1].astype(np.int16); R, G, B = c[..., 0], c[..., 1], c[..., 2]
+    yellow = (R > 150) & (G > 100) & (R >= G - 10) & (G - B > 50) & (R - B > 80)
+    white = (c.min(axis=2) > 150) & (c.max(axis=2) - c.min(axis=2) < 50)
+    out = None
+    for a, b in _runs((yellow | white).sum(axis=1) >= 2):
+        ye, wh = yellow[a:b], int(white[a:b].sum()); n = int(ye.sum()); cols = np.flatnonzero(ye.any(axis=0))
+        if b - a < 8 or not len(cols) or wh > n * 0.15: continue
+        fill = n / ((b - a) * (cols[-1] - cols[0] + 1))
+        if cols[-1] - cols[0] < b - a or not 0.06 < fill < 0.6: continue                     # đốm sáng / mảng màu, không phải chữ
+        if out is None: out = img.copy()
+        pad = max(2, (b - a) // 6); bg = np.median(c[~(yellow | white)], axis=0)
+        out[max(0, y0 + a - pad):y0 + b + pad, max(0, x0 + int(cols[0]) - pad * 2):x0 + int(cols[-1]) + 1 + pad * 2] = bg
+    return (img, False) if out is None else (out, True)
+
 class _Track:
     """Trạng thái phát hiện thay đổi của 1 vùng."""
-    __slots__ = ("prev", "last_ocr", "last_move", "dirty_since", "has_text", "miss")
-    def __init__(self): self.prev = self.last_ocr = None; self.last_move = self.dirty_since = 0; self.has_text = False; self.miss = 0
+    __slots__ = ("prev", "last_ocr", "last_move", "dirty_since", "has_text", "miss", "ink", "ink_ocr", "ink_move", "read_at")
+    def __init__(self):
+        self.prev = self.last_ocr = self.ink = self.ink_ocr = None
+        self.last_move = self.dirty_since = self.ink_move = self.read_at = 0; self.has_text = False; self.miss = 0
 
 class CaptureWorker(QThread):
     """Theo dõi nhiều vùng theo thứ tự ưu tiên. Mỗi vùng chỉ tốn chụp + chữ ký (~1-3ms); OCR chỉ khi vùng đó đổi rồi đứng yên.
@@ -59,29 +101,35 @@ class CaptureWorker(QThread):
         if abs(s - 1) > 0.01: img = ocr._resize(img, s)
         return join_lines(eng.recognize(img))
 
+    def _name_shown(self, sct, sr, regs):
+        """Vùng tên đè lên vùng thoại thì có lúc chứa thoại: chỉ coi là tên khi là chữ vàng. Vùng tên nằm riêng: luôn là tên."""
+        return not any(overlaps(sr, r) for _, r in regs) or strip_name(grab(sct, sr), sr, sr)[1]
+
     def _scan(self, sct, eng, regs, tracks, force):
         """1 lượt qua các vùng (đã theo thứ tự ưu tiên)."""
         thr, st_ms = self.cfg["diff_threshold"], self.cfg["stable_ms"]; busy = []      # vùng trên đang có chữ
         for i, r in regs:
             t = tracks.setdefault((i, r["x"], r["y"], r["w"], r["h"]), _Track())
-            img = grab(sct, r); sig = signature(img); now = time.time()
+            img = grab(sct, r); sig = signature(img); ik = ink(img); now = time.time(); ms = lambda since: (now - since) * 1000
             if changed(sig, t.prev, thr): t.last_move = now                # so với khung ngay trước: còn đang chạy chữ?
-            t.prev = sig
+            if not same_ink(ik, t.ink): t.ink_move = now
+            t.prev, t.ink = sig, ik
             # so với khung đã OCR: nền nhấp nháy rồi về y cũ -> khỏi OCR lại; chữ đổi dù ít -> OCR lại
-            dirty = changed(sig, t.last_ocr, thr)
+            dirty = changed(sig, t.last_ocr, thr); same = same_ink(ik, t.ink_ocr)
             if not dirty: t.dirty_since = 0
             elif not t.dirty_since: t.dirty_since = now
             if r.get("yield", True) and any(not overlaps(u, r) for u in busy): continue     # vùng trên (không chồng) đang có thoại -> chỉ theo dõi
-            stable = (now - t.last_move) * 1000 >= st_ms
+            still, ink_still = ms(t.last_move) >= st_ms, ik is not None and ms(t.ink_move) >= st_ms      # cả ảnh đứng yên / chữ trắng đứng yên trên nền động
             # nền động không bao giờ đứng yên -> vẫn OCR sau 1 lúc; OCR ra rỗng thì giãn dần 2s -> 4s -> 8s
-            stuck = t.dirty_since and (now - t.dirty_since) * 1000 >= max(2000, 3 * st_ms) * 2 ** min(t.miss, 2)
-            if force or (dirty and (stable or stuck)):
-                t.last_ocr = sig; t.dirty_since = 0
-                text = self._ocr(eng, img); t.has_text = has_text(text)
-                t.miss = 0 if t.has_text or stable else t.miss + 1
-                sr = self.cfg["speaker_region"]
-                spk = self._ocr(eng, grab(sct, sr)) if t.has_text and sr and i == regs[0][0] else ""
-                self.text_ready.emit(i, spk, text)
+            stuck = t.dirty_since and ms(t.dirty_since) >= max(2000, 3 * st_ms) * 2 ** min(t.miss, 2)
+            if t.has_text and same and not still: stuck = ink_still = ms(t.read_at) >= SOFT_MS      # chỉ nền đổi, chữ vẫn thế
+            if force or (dirty and (still or ink_still or stuck)):
+                t.last_ocr, t.ink_ocr, t.dirty_since, t.read_at = sig, ik, 0, now
+                sr = self.cfg["speaker_region"]; im, named = strip_name(img, r, sr)
+                text = self._ocr(eng, im); t.has_text = has_text(text)
+                t.miss = 0 if t.has_text or still else t.miss + 1
+                spk = self._ocr(eng, grab(sct, sr)) if t.has_text and sr and (named or i == regs[0][0] and self._name_shown(sct, sr, regs)) else ""
+                self.text_ready.emit(i, spk, text)               # đọc lúc chữ chưa chạy hết cũng phát: câu đủ sẽ thay câu dở (App._grown)
             if t.has_text: busy.append(r)
 
     def run(self):

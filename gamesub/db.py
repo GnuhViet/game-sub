@@ -69,9 +69,9 @@ class DB:
 
     def terms_in(self, text):
         """Các mục glossary xuất hiện trong text (khớp nguyên từ, không phân biệt hoa thường)."""
-        out = []
+        out, low = [], text.lower()
         for g in self.glossary():
-            if re.search(rf"(?<!\w){re.escape(g['term'])}(?!\w)", text, re.I): out.append(g)
+            if g["term"].lower() in low and re.search(rf"(?<!\w){re.escape(g['term'])}(?!\w)", text, re.I): out.append(g)
         return out
 
     # ---- vocab

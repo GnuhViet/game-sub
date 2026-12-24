@@ -139,7 +139,7 @@ def _multi_region(yield1):
         return img(100)
     class Eng:
         name = "fake"; calls = 0
-        def recognize(self, im): Eng.calls += 1; v = int(im.max()); return [f"text {v}"] if v else []
+        def recognize(self, im): Eng.calls += 1; v = int(im.max()); return [f"text {v}."] if v else []
     cap.grab = fake_grab; cap.ocr.create = lambda n, l: Eng()
     class FakeMss:
         def close(self): pass
@@ -155,9 +155,9 @@ def _multi_region(yield1):
 def test_capture_multi_region_priority():
     """Vùng 2 "nhường": vùng 1 còn chữ thì không OCR vùng 2; vùng 1 hết chữ -> OCR vùng 2 ngay. Không nhường: OCR cả 2."""
     got, calls = _multi_region(True)
-    assert got == [(0, "text 200"), (0, ""), (1, "text 100")] and calls == 3, (got, calls)
+    assert got == [(0, "text 200."), (0, ""), (1, "text 100.")] and calls == 3, (got, calls)
     got, calls = _multi_region(False)
-    assert got == [(0, "text 200"), (1, "text 100"), (0, "")] and calls == 3, (got, calls)
+    assert got == [(0, "text 200."), (1, "text 100."), (0, "")] and calls == 3, (got, calls)
 
 def test_capture_overlap_no_yield():
     """Vùng 2 chồng lên vùng 1: chữ vùng 2 có thể tràn sang vùng 1 -> vùng 2 không nhường, vẫn OCR dù vùng 1 có chữ."""
@@ -178,6 +178,76 @@ def test_capture_overlap_no_yield():
     while time.time() < end: q.processEvents(); time.sleep(0.01)
     w.stop(); q.processEvents()
     assert got == [(0, "text 200"), (1, "text 100")], got
+
+def test_short_line_not_lost():
+    """Câu không có dấu kết biến mất rất nhanh: vẫn phát ra, trước tín hiệu hết chữ."""
+    import types
+    clk = [0.0]; real = cap.time; cap.time = types.SimpleNamespace(time=lambda: clk[0] + 100)
+    def grab(sct, r): a = np.zeros((40, 200, 3), np.uint8); a[10:30, 20:60] = 230 if 0.2 < clk[0] < 0.7 else 0; return a
+    class Eng:
+        def recognize(self, im): return ["Black Shores"] if im.max() else []
+    try:
+        cap.grab = grab; cfg = Config(Path(tempfile.mkdtemp()) / "s.json"); cfg.update(stable_ms=150); w = cap.CaptureWorker(cfg); got = []; w.text_ready.connect(lambda i, s, t: got.append(t)); tr = {}
+        while clk[0] < 3: w._scan(None, Eng(), [(0, {"x": 0, "y": 0, "w": 200, "h": 40})], tr, False); clk[0] += 0.05
+    finally: cap.time = real
+    assert [t for i, t in enumerate(got) if t or i] == ["Black Shores", ""], got
+
+def test_strip_yellow_name():
+    """Vùng tên đè lên vùng 2: tên chữ vàng bị xóa trước khi OCR; thoại trắng / từ tô vàng giữa câu / mảng nền vàng giữ nguyên."""
+    from PIL import Image, ImageDraw, ImageFont
+    Y, W = (255, 205, 60), (240, 240, 240); font = ImageFont.load_default(size=24)
+    def scene(*parts):
+        im = Image.new("RGB", (500, 150), (10, 12, 50)); d = ImageDraw.Draw(im)
+        for x, y, s, col in parts: d.text((x, y), s, col, font=font)
+        return np.array(im)
+    r1, r2, zone = ({"x": 0, "y": 60, "w": 500, "h": 90}, {"x": 0, "y": 0, "w": 500, "h": 95}, {"x": 20, "y": 5, "w": 460, "h": 45})
+    story = scene((60, 12, "Pursuer from the Order", Y), (60, 62, "Search every corner!", W))
+    action = scene((60, 12, "We must reach the city", W), (60, 62, "before dawn.", W))
+    crop = lambda im, r: im[r["y"]:r["y"] + r["h"], r["x"]:r["x"] + r["w"]]
+    out, named = cap.strip_name(crop(story, r2), r2, zone)
+    assert named and np.ptp(out[:55].reshape(-1, 3), axis=0).max() == 0 and (out[60:] == story[60:95]).all()
+    assert not cap.strip_name(crop(story, r1), r1, zone)[1] and not cap.strip_name(crop(story, r2), r2, None)[1]
+    mixed = scene((60, 12, "We must find", W), (240, 12, "Phrolova", Y))
+    block = scene(); block[10:40, 100:300] = Y
+    for im in (action, mixed, block):
+        out, named = cap.strip_name(crop(im, r2), r2, zone); assert not named and (out == crop(im, r2)).all()
+    # cả lượt quét: vùng 2 mất tên, tên vào ô speaker; lúc action thoại không bị coi là tên
+    class Eng:
+        def recognize(self, im): return [["name" if (im.max(axis=(0, 1)) - im.min(axis=(0, 1)))[2] < 100 else "white text"][0]]
+    cfg = Config(Path(tempfile.mkdtemp()) / "s.json"); cfg.update(regions=[r1, r2], speaker_region=zone)
+    for im, want in ((story, [(0, "name", "white text"), (1, "name", "white text")]), (action, [(0, "", "white text"), (1, "", "white text")])):
+        cap.grab = lambda sct, r, im=im: crop(im, r).copy()
+        w = cap.CaptureWorker(cfg); got = []; w.text_ready.connect(lambda i, s, t: got.append((i, s, t)))
+        w._scan(None, Eng(), [(0, r1), (1, r2)], {}, True); assert got == want, got
+
+def test_typing_text():
+    """Đồng hồ ảo: câu dài chữ chạy > 2s, ngắt ở dấu phẩy, nền tĩnh / nền động -> câu đủ ra nhanh, các bản dở trước đó đều được App thay tại chỗ."""
+    from gamesub.app import App; from gamesub.textnorm import norm
+    import types
+    from PIL import Image, ImageDraw, ImageFont
+    font = ImageFont.load_default(size=20); rng = np.random.default_rng(3)
+    big = np.asarray(Image.fromarray(rng.integers(5, 120, (14, 60, 3), np.uint8)).resize((1800, 300), Image.BICUBIC))
+    lines = ["If the frequency you heard back then was hers, then we", "have no choice but to follow it, even if it leads us to", "the very end of the Black Shores."]; full = " ".join(lines)
+    ts, t = [], 0.3
+    for ch in "".join(lines): t += 1 / 40; ts.append(t); t += 0.4 if ch == "," else 0
+    real = cap.time
+    try:
+        for moving in (False, True):
+            clk = [0.0]; vis = [""]; n = [0]
+            def grab(sct, r):
+                k = sum(x <= clk[0] for x in ts); ox = int(80 * clk[0]) if moving else 0; o = []
+                im = Image.fromarray(big[60:167, ox:ox + 690]); d = ImageDraw.Draw(im)
+                for i, l in enumerate(lines): p = l[:max(0, k)]; k -= len(l); o.append(p); d.text((20, 6 + i * 30), p, (240, 240, 240), font=font)
+                vis[0] = " ".join(x for x in o if x); return np.asarray(im)
+            class Eng:
+                def recognize(self, im): n[0] += 1; v = vis[0]; clk[0] += 0.3; return [v] if v else []
+            cap.grab = grab; cap.time = types.SimpleNamespace(time=lambda: clk[0] + 100)
+            cfg = Config(Path(tempfile.mkdtemp()) / "s.json"); cfg.update(stable_ms=150); w = cap.CaptureWorker(cfg); got = []
+            w.text_ready.connect(lambda i, s, x: x and got.append((clk[0], x))); tracks = {}
+            while clk[0] < ts[-1] + 3: w._scan(None, Eng(), [(0, {"x": 0, "y": 0, "w": 690, "h": 107})], tracks, False); clk[0] += 0.1
+            first = next(at for at, x in got if x == full); part = [x for _, x in got if x != full]
+            assert first - ts[-1] < 0.9 and all(full.startswith(x) and App._grown(norm(x), norm(full)) for x in part), (moving, got, ts[-1], n)
+    finally: cap.time = real
 
 def test_capture_backoff_on_empty_noise():
     """Nền động (không bao giờ đứng yên), OCR ra rỗng: OCR thưa dần 2s -> 4s -> 8s thay vì mỗi 2s."""
@@ -236,4 +306,4 @@ def test_google_fallback_and_cache():
     assert tr.translate("Same line.") == ("Bản dịch", "google", "") and tr.translate("Same line.") == ("Bản dịch", "google", "") and len(n) == 1
 
 if __name__ == "__main__":
-    test_capture_waits_for_stable_text(); print("PASS capture"); test_capture_skips_same_frame(); print("PASS skip same frame"); test_capture_rereads_slow_typing_tail(); print("PASS typing tail"); test_capture_detects_short_line_swap(); print("PASS short line swap"); test_capture_waits_for_target_app(); print("PASS target app"); test_google_fallback_and_cache(); print("PASS google fallback + cache"); test_streaming_parsers(); print("PASS translate"); test_capture_multi_region_priority(); print("PASS multi region"); test_capture_backoff_on_empty_noise(); print("PASS backoff"); test_capture_overlap_no_yield(); print("PASS overlap no yield")
+    test_capture_waits_for_stable_text(); print("PASS capture"); test_capture_skips_same_frame(); print("PASS skip same frame"); test_capture_rereads_slow_typing_tail(); print("PASS typing tail"); test_capture_detects_short_line_swap(); print("PASS short line swap"); test_capture_waits_for_target_app(); print("PASS target app"); test_google_fallback_and_cache(); print("PASS google fallback + cache"); test_streaming_parsers(); print("PASS translate"); test_capture_multi_region_priority(); print("PASS multi region"); test_capture_backoff_on_empty_noise(); print("PASS backoff"); test_capture_overlap_no_yield(); print("PASS overlap no yield"); test_strip_yellow_name(); print("PASS strip name"); test_typing_text(); test_short_line_not_lost(); print("PASS typing text")

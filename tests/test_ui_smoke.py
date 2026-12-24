@@ -71,14 +71,18 @@ assert "Lỗi dịch" in a.ov._tag and a.ov._alert and "Lỗi dịch" in a.ov.ta
 
 # 3) history nav
 a.goto(a.pos - 1); assert "[2/3]" in a.ov._tag; a.goto(len(a.history) - 1); assert "[" not in a.ov._tag
-rows = []; a.ov.pick_from = lambda r: rows.extend(r); a.on_action("history")       # menu lịch sử: mới nhất trên cùng, đang xem có dấu
-assert [r[0] for r in rows] == [2, 1, 0] and rows[0][3] and rows[2][1] == "Rover, cuối cùng anh cũng tỉnh rồi." and "woke up" in rows[2][2], rows
-a.goto(0); rows.clear(); a.on_action("history"); assert rows[0][:2] == (2, "Về câu mới nhất") and rows[1][0] is None and rows[4][3]
-a.ov.pick_from = lambda r: 2; a.on_action("history"); assert a.pos == 2 and "[" not in a.ov._tag
-del a.ov.pick_from
-from PySide6.QtCore import QTimer as _QT
-_QT.singleShot(150, lambda: QApplication.activePopupWidget() and QApplication.activePopupWidget().close())
-assert a.ov.pick_from([(0, "x" * 500, "tip", True), (None, "", "", False), ("", "mờ", "", False)]) is None     # menu thật mở/đóng không lỗi
+# bảng Lịch sử: đủ câu, tự xuống dòng, bấm số = xem lại, bấm từ = tra, tìm, không tự vẽ lại khi đang bôi đen
+hw = a.hist_win; a.on_action("history"); pump(0.1); assert hw.isVisible() and "woke up" in hw.view.toPlainText() and "Rover, cuối cùng anh cũng tỉnh rồi." in hw.view.toPlainText()
+from PySide6.QtCore import QUrl as _U
+hw._link(_U(f"l:{a.history[0]['id']}")); assert a.pos == 0; hw.refresh(); assert not hw.latest.isHidden(); hw.latest.click(); assert a.pos == len(a.history) - 1
+from PySide6.QtTest import QTest
+clicked = []; hw.word_click.disconnect(a._click_from); hw.word_click.connect(lambda l, w, p: clicked.append((l, w))); tc = hw.view.document().find("woke"); tc.setPosition(tc.position() - 2); QTest.mouseClick(hw.view.viewport(), Qt.LeftButton, Qt.NoModifier, hw.view.cursorRect(tc).center()); assert clicked == [(a.history[0], "woke")], clicked; hw.word_click.connect(a._click_from); a.pop.close_pop(); a.lookup_ctx = None
+hw.find.setText("woke"); assert "brand new" not in hw.view.toPlainText() and "woke up" in hw.view.toPlainText(); hw.find.setText("")
+LONG = "long words here " * 20; a.history[0]["vi"], keep = LONG, a.history[0]["vi"]
+for w_ in (900, 400): hw.resize(w_, 400); pump(0.35); assert hw.view.horizontalScrollBar().maximum() == 0 and LONG.strip() in hw.view.toPlainText(), w_      # không cắt chữ, không cuộn ngang
+hw.view.selectAll(); a.history[0]["vi"] = keep; hw.refresh(); assert LONG.strip() in hw.view.toPlainText()
+hw.view.setTextCursor(type(hw.view.textCursor())()); hw.refresh(); assert LONG.strip() not in hw.view.toPlainText()
+a.on_action("history"); assert not hw.isVisible() and not hw.poll.isActive() and a.cfg["history_geom"][2] == 400
 
 # 3b) mặc định: rê chuột không hiện popup, bấm vào từ mới hiện
 assert a.cfg["popup_trigger"] == "click"; a.pop.hide(); a.on_hover("finally", QPoint(500, 500)); pump(0.5); assert not a.pop.isVisible()
@@ -377,11 +381,25 @@ vd.lst.setCurrentRow(1); assert not vd.install.isEnabled(); vd._go(); assert vd.
 vd.lst.setCurrentRow(0); vd._go(); assert vd.chosen["tag"] == "v9.0-beta.1"
 vd = VersionDialog(rels, lambda t: False, False); assert not vd.install.isEnabled() and "git pull" in vd.hint.text()
 
-# 16) lịch sử giữ đúng 30 câu (bằng số câu menu Lịch sử hiện)
+# 16) lịch sử giữ đúng HISTORY_N câu
 a.cfg["translate"] = False
 import random as _r
-for n in range(40): a.on_text("", f"Line{n} " + " ".join("".join(_r.Random(n * 9 + k).choices("abcdefghij", k=5)) for k in range(6)))     # câu khác hẳn nhau (không bị chống trùng)
-assert len(a.history) == a.HISTORY_N == 30 and a.history[-1]["src"].startswith("Line39 ") and a.pos == 29, (len(a.history), a.history[-1]["src"])
+for n in range(a.HISTORY_N + 10): a.on_text("", f"Line{n} " + " ".join("".join(_r.Random(n * 9 + k).choices("abcdefghij", k=5)) for k in range(6)))     # câu khác hẳn nhau (không bị chống trùng)
+assert len(a.history) == a.HISTORY_N and a.history[-1]["src"].startswith(f"Line{a.HISTORY_N + 9} ") and a.pos == a.HISTORY_N - 1, (len(a.history), a.history[-1]["src"])
+a.on_action("history"); pump(0.1); assert len(hw.shown) == 60 and hw.shown[-1] is a.history[-1]; hw._link(_U("all:0")); assert len(hw.shown) == a.HISTORY_N; a.on_action("history")
+
+# 16b) câu đọc dở rồi chữ chạy tiếp: thay tại chỗ (kể cả khi giống > 92%), không thêm câu; bản dịch của câu dở về muộn thì bỏ
+END = "If the frequency you heard was truly hers then we have no choice but to follow it to the end of the Black Shores."
+a.on_text("", "", 0); n0 = len(a.history); hid = [l["id"] for l in a.history]
+for cut_ in (40, 9, 0): a.on_text("", END[:len(END) - cut_], 0)
+assert a.ov.src == END and len([l for l in a.history if l["id"] not in hid]) == 1
+a.on_text("", END + " V", 0); assert a.ov.src == END            # rác OCR 1-2 ký tự: không coi là chạy thêm
+import threading as _th
+a.cfg["translate"] = True; go = _th.Event(); tr0 = a.tr.translate
+def slow(t, *_, **k): (go.wait(3) if t.endswith("lighthouse") else None); return "VI:" + t, "google", ""
+a.tr.translate = slow; a.on_text("", "", 0); a.on_text("", "Follow me toward the lighthouse", 0); a.on_text("", "Follow me toward the lighthouse before nightfall.", 0); pump(0.2); go.set(); pump(0.3)
+assert a.ov.vi.text() == "VI:Follow me toward the lighthouse before nightfall.", a.ov.vi.text()
+a.tr.translate = tr0; a.on_text("", "", 0)
 
 # 17) vùng chồng nhau: câu đầy đủ thắng mẩu câu (dù ưu tiên thấp hơn); dài ngang nhau -> theo ưu tiên; vùng không chồng -> không gộp
 a.cfg["translate"] = False; a.cfg["regions"] = [C.region({"x": 0, "y": 0, "w": 100, "h": 50}), C.region({"x": 50, "y": 0, "w": 100, "h": 50}),
@@ -398,6 +416,18 @@ a.on_text("", SAME, 1); a.on_text("", SAME + "!", 0); assert a.history[-1]["reg"
 a.on_text("", "", 0); a.on_text("", "", 1)
 a.on_text("", FRAG, 0); a.on_text("", FULL, 2); assert a.ov.src == FRAG and a.history[-2]["src"] == FULL      # vùng 3 không chồng: theo ưu tiên, không gộp
 a.on_text("", "", 0); a.on_text("", "", 2)
+# tên dính vào thoại (không tách được theo màu): câu khớp sub thắng dù ngắn hơn; phần dư là 1 câu trọn vẹn thì vẫn lấy câu đầy đủ
+idx, subs_on = a.index, a.cfg["use_subs"]; a.cfg["use_subs"] = True; a.index = type(idx)()
+a.index.build([("Search every corner!", "Lục soát mọi ngóc ngách!"), ("Where are you going?", "Đi đâu đấy?"), ("We must reach the ancient city before dawn.", "Phải tới thành cổ trước bình minh.")])
+def two(t1, t2, first=0):
+    for r, t in ([(0, t1), (1, t2)] if first == 0 else [(1, t2), (0, t1)]): a.on_text("", t, r)
+    s = a.ov.src; a.on_text("", "", 0); a.on_text("", "", 1); return s
+for f in (0, 1):
+    assert two("Search every corner!", "Pursuer from the Order Search every corner!", f) == "Search every corner!"
+    assert two("before dawn.", "We must reach the ancient city before dawn.", f) == "We must reach the ancient city before dawn."
+    assert two("Where are you going?", "Hold on a moment! Where are you going?", f) == "Hold on a moment! Where are you going?"
+    assert two("Search every corner!", "Seorch evory cornar!", f) == "Search every corner!"
+a.index, a.cfg["use_subs"] = idx, subs_on
 # chế độ sửa vùng: Shift + kéo trong vùng có sẵn = vẽ vùng mới; bấm lại chỗ chồng = chọn vùng nằm dưới
 ed = RegionEditor([C.region({"x": 100, "y": 100, "w": 300, "h": 200})], None); ed.start(); assert not ed.overlapping()
 QTest.mousePress(ed, Qt.LeftButton, Qt.ShiftModifier, QPoint(150, 150)); QTest.mouseRelease(ed, Qt.LeftButton, Qt.ShiftModifier, QPoint(250, 200))

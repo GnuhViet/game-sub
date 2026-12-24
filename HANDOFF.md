@@ -59,6 +59,10 @@ Phiên 5 (v0.3.0): nhiều vùng chụp theo ưu tiên (`cfg["regions"]`, `confi
 vùng `yield` không OCR khi vùng trên còn chữ, nền động OCR rỗng giãn 2→4→8s; app hiện vùng ưu tiên cao nhất, câu vùng dưới vào lịch sử và dịch khi xem.
 Chế độ sửa vùng `RegionEditor` (Ctrl+Alt+R): kéo/đổi cỡ/xóa/xếp ưu tiên, OCR thử, Gợi ý vùng (`ocr.boxes()` + `ocr.blocks()`), bám mép. Cài đặt → OCR có bảng vùng.
 Vùng chồng nhau (`config.overlaps`): không nhường nhau; câu nằm gọn trong câu vùng khác -> câu dài hơn ≥20% thắng, ngang nhau theo ưu tiên (`App._overlap_winner`).
+Trừ khi chỉ câu ngắn khớp sub (câu dài dính tên) -> câu ngắn thắng; cả hai khớp cùng 1 câu sub -> theo ưu tiên.
+Vùng tên đè lên vùng thoại: `capture.strip_name` xóa dòng chữ vàng trong vùng tên khỏi ảnh trước khi OCR; chữ trắng (thoại) giữ nguyên.
+Chữ chạy dần (`capture._scan`): `ink()` = chữ ký riêng nét chữ trắng nên nền động không cản; chữ đứng yên `stable_ms` là đọc ngay, không chờ thêm (user chọn tốc độ).
+Câu đọc dở rồi chạy tiếp: `App._grown` thay tại chỗ. Lịch sử là bảng `ui_history.HistoryWindow`. Đo tốc độ: `tools/bench.py`.
 
 Phiên 4: build exe 1 file (`build.bat`, `--diag`). Nút tải OCR engine (`engines.py`): RapidOCR = giải nén wheel PyPI (bản ghim) vào `engines/py`
 (exe cần `--collect-submodules numpy`), Tesseract = bộ cài UB-Mannheim `/S /D=engines/tesseract` (CHƯA test, cần UAC).

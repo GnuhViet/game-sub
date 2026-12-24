@@ -363,22 +363,6 @@ class Overlay(QWidget):
     def leaveEvent(self, e):
         if not self._menu_open: self.hide_bar.start()            # đang mở menu ☰ thì giữ toolbar
 
-    def pick_from(self, rows, anchor="history"):
-        """Menu xổ xuống dưới nút anchor (bị gom vào ☰ thì dưới ☰). rows: [(key, chữ, tooltip, đang chọn)];
-        key None = gạch ngăn, "" = dòng mờ không bấm được. Trả key được chọn hoặc None."""
-        m = QMenu(self); m.setToolTipsVisible(True); fm = m.fontMetrics(); got = {}
-        for key, text, tip, cur in rows:
-            if key is None: m.addSeparator(); continue
-            a = m.addAction(fm.elidedText(text.replace("\n", " "), Qt.ElideRight, 480).replace("&", "&&")); a.setToolTip(tip); a.setEnabled(key != "")
-            if cur: a.setCheckable(True); a.setChecked(True)
-            a.triggered.connect(lambda _=0, k=key: got.setdefault("k", k))
-        b = self.btns[anchor]; at = self.more if b in self.flow.hidden or not b.isVisible() else b
-        self._menu_open = True; self.hide_bar.stop()
-        m.exec(at.mapToGlobal(QPoint(0, at.height())))
-        self._menu_open = False
-        if not self.underMouse(): self.hide_bar.start()
-        return got.get("k")
-
     def _more_menu(self):
         """Nút ☰: các nút toolbar bị ẩn vì overlay hẹp (OverflowLayout.hidden)."""
         keys = {b: k for k, b in self.btns.items()}; m = QMenu(self)
