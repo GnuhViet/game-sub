@@ -1,6 +1,7 @@
 """Thread chụp vùng màn hình -> phát hiện thay đổi -> chờ ổn định (hiệu ứng chữ chạy) -> OCR."""
 import time, traceback
 import numpy as np
+from rapidfuzz import fuzz
 from PySide6.QtCore import QThread, Signal
 from . import ocr, winapp
 from .textnorm import join_lines, has_text
@@ -70,12 +71,26 @@ def strip_name(img, r, zone):
         out[max(0, y0 + a - pad):y0 + b + pad, max(0, x0 + int(cols[0]) - pad * 2):x0 + int(cols[-1]) + 1 + pad * 2] = bg
     return (img, False) if out is None else (out, True)
 
+def is_tail(rows, r, up, u):
+    """Chữ của vùng r (rows: khung từng dòng, tọa độ trong vùng) chỉ là phần đuôi của câu mà vùng u chồng lên nó thấy đủ hơn (up)?
+    = mọi dòng nằm gọn trong u, và u còn dòng cùng cỡ sát ngay phía trên, hoặc phần u thấy thêm dài hơn hẳn (r chỉ dính chữ vụn của cảnh nền).
+    So vị trí nên OCR lệch vài chữ vẫn đúng."""
+    if not rows or not up or not overlaps(r, u): return False
+    a = [(x0 + r["x"], y0 + r["y"], x1 + r["x"], y1 + r["y"]) for x0, y0, x1, y1 in rows]; h = a[0][3] - a[0][1]; m = h * 0.25
+    if any(x0 < u["x"] - m or y0 < u["y"] - m or x1 > u["x"] + u["w"] + m or y1 > u["y"] + u["h"] + m for x0, y0, x1, y1 in a): return False
+    mid = (a[0][1] + a[0][3]) / 2; above = [b for b in up if (b[1] + b[3]) / 2 + u["y"] < mid - h * 0.6]
+    if not above: return False
+    if sum(b[2] - b[0] for b in above) > 2 * sum(b[2] - b[0] for b in a): return True
+    b = max(above, key=lambda b: b[3]); return a[0][1] - (b[3] + u["y"]) < 1.2 * h and 0.6 < (b[3] - b[1]) / max(1, h) < 1.65
+
 class _Track:
     """Trạng thái phát hiện thay đổi của 1 vùng."""
-    __slots__ = ("prev", "last_ocr", "last_move", "dirty_since", "has_text", "miss", "ink", "ink_ocr", "ink_move", "read_at", "name_col")
+    __slots__ = ("prev", "last_ocr", "last_move", "dirty_since", "has_text", "miss", "ink", "ink_ocr", "ink_move", "read_at", "name_col", "rows", "sent", "conf", "last", "retry")
     def __init__(self):
         self.prev = self.last_ocr = self.ink = self.ink_ocr = self.name_col = None
         self.last_move = self.dirty_since = self.ink_move = self.read_at = 0; self.has_text = False; self.miss = 0
+        self.conf = 0; self.last = ""; self.retry = False                  # số lần liên tiếp đọc ra y như nhau; chữ đọc lần cuối
+        self.rows = []; self.sent = False              # khung các dòng đọc lần cuối; đã phát chữ (không bị coi là mẩu đuôi)?
 
 class CaptureWorker(QThread):
     """Theo dõi nhiều vùng theo thứ tự ưu tiên. Mỗi vùng chỉ tốn chụp + chữ ký (~1-3ms); OCR chỉ khi vùng đó đổi rồi đứng yên.
@@ -102,13 +117,14 @@ class CaptureWorker(QThread):
         s = float(self.cfg["ocr_scale"] or 1)
         if abs(s - 1) > 0.01: img = ocr._resize(img, s)
         if t is None or not hasattr(eng, "read"): return "", join_lines(eng.recognize(img))
-        name, lines, col = eng.read(img, sure, t.name_col)
+        name, lines, col, t.rows = eng.read(img, sure, t.name_col)
+        t.rows = [tuple(v / s for v in b) for b in t.rows]
         if col is not None: t.name_col = col
         return name, join_lines(lines)
 
-    def _name_shown(self, sct, sr, regs):
+    def _name_shown(self, sct, sr, regs, self_split=False):
         """Vùng tên đè lên vùng thoại thì có lúc chứa thoại: chỉ coi là tên khi là chữ vàng. Vùng tên nằm riêng: luôn là tên."""
-        return not any(overlaps(sr, r) for _, r in regs) or strip_name(grab(sct, sr), sr, sr)[1]
+        return not any(overlaps(sr, r) for _, r in regs) or not self_split and strip_name(grab(sct, sr), sr, sr)[1]
 
     def _scan(self, sct, eng, regs, tracks, force):
         """1 lượt qua các vùng (đã theo thứ tự ưu tiên)."""
@@ -128,14 +144,26 @@ class CaptureWorker(QThread):
             ink_still = (ik is not None or t.ink_ocr is not None) and ms(t.ink_move) >= st_ms      # nền động: chữ trắng đứng yên, hoặc vừa biến mất (đọc lại ngay để nhả vùng dưới)
             # nền động không bao giờ đứng yên -> vẫn OCR sau 1 lúc; OCR ra rỗng thì giãn dần 1s -> 2s -> 4s -> 8s
             stuck = t.dirty_since and ms(t.dirty_since) >= max(1000, 3 * st_ms) * 2 ** min(t.miss, 3)
-            if t.has_text and same and not still: stuck = ink_still = ms(t.read_at) >= SOFT_MS      # chỉ nền đổi, chữ vẫn thế
-            if force or (dirty and (still or ink_still or stuck)):
+            if same and not still:                               # chỉ nền đổi, chữ vẫn thế
+                if t.has_text: stuck = ink_still = ms(t.read_at) >= min(SOFT_MS, 1000 * 2 ** t.conf)      # nền chói có thể làm OCR sai: kiểm lại sau 1s, khớp thì giãn 2s -> 4s
+                else: ink_still = False                          # đã đọc ra rỗng: không đọc đi đọc lại, để nhịp giãn dần (stuck) lo
+            if force or t.retry or (dirty and (still or ink_still or stuck)):
                 t.last_ocr, t.ink_ocr, t.dirty_since, t.read_at = sig, ik, 0, now
-                sr = self.cfg["speaker_region"]; im, named = strip_name(img, r, sr)
-                auto, text = self._ocr(eng, im, len(regs) > 1, t); t.has_text = has_text(text)
+                sr = self.cfg["speaker_region"]; self_split = hasattr(eng, "read")      # engine tự tách tên theo màu: không xóa gì trong ảnh (vùng tên đặt lệch lên thoại sẽ mất chữ)
+                im, named = (img, False) if self_split else strip_name(img, r, sr)
+                auto, text = self._ocr(eng, im, len(regs) > 1, t)
+                # câu ngắn đi mà vẫn giống câu cũ = OCR hụt giữa lúc chữ đang chạy: đọc lại ngay lượt sau (1 lần), chưa phát
+                t.retry = not force and not t.retry and not still and has_text(text) and len(text) < len(t.last) * 0.95 and fuzz.partial_ratio(text, t.last) >= 70
+                if t.retry: busy.append(r); continue
+                t.has_text = has_text(text)
+                t.conf = t.conf + 1 if t.has_text and fuzz.ratio(text, t.last) >= 95 else 0; t.last = text
                 t.miss = 0 if t.has_text or still else t.miss + 1
-                spk = auto or self._ocr(eng, grab(sct, sr))[1] if auto or t.has_text and sr and (named or i == regs[0][0] and self._name_shown(sct, sr, regs)) else ""
-                self.text_ready.emit(i, spk, text)               # đọc lúc chữ chưa chạy hết cũng phát: câu đủ sẽ thay câu dở (App._grown)
+                spk = auto or self._ocr(eng, grab(sct, sr))[1] if auto or t.has_text and sr and (named or i == regs[0][0] and self._name_shown(sct, sr, regs, self_split)) else ""
+                others = [(j, u, tracks[k]) for j, u in regs if j != i and (k := (j, u["x"], u["y"], u["w"], u["h"])) in tracks]
+                if t.has_text and any(o.has_text and is_tail(t.rows, r, o.rows, u) for _, u, o in others): spk = text = ""      # vùng khác thấy cả câu
+                t.sent = bool(text); self.text_ready.emit(i, spk, text)               # đọc lúc chữ chưa chạy hết cũng phát: câu đủ sẽ thay câu dở (App._grown)
+                for j, u, o in others:                           # vùng đọc trước đó hóa ra chỉ thấy đuôi câu này -> rút lại
+                    if t.sent and o.sent and is_tail(o.rows, u, t.rows, r): o.sent = False; self.text_ready.emit(j, "", "")
             if t.has_text: busy.append(r)
 
     def run(self):

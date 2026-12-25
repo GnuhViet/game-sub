@@ -135,30 +135,54 @@ class App:
         n = norm(text); old = self.rline.get(reg)
         if old is not None and old.get("reg") == reg and self._grown(norm(old["src"]), n):      # câu cũ đọc lúc chữ chưa chạy hết: thay tại chỗ, không thêm câu mới
             self.rlast[reg] = n; old["src"] = text; old["speaker"] = speaker.strip() or old["speaker"]
-            if not old.get("pending"): self.resolve(old)
-            return
+            self._regrown(old, n, text); return
         if self.rlast.get(reg) and fuzz.ratio(n, self.rlast[reg]) >= self.cfg["dedupe_ratio"]: return
         self.rlast[reg] = n; cur = self.history[self.pos] if self.history else None; losers = []
         for ol in {id(v): v for v in self.rline.values()}.values():          # vùng chồng nhau: câu đầy đủ thắng mẩu câu
             w = self._overlap_winner(n, reg, ol, text)
-            if w == "old": self.rline[reg] = ol; return                        # câu này là mẩu / bản trùng của câu vùng kia
-            if w == "new": losers.append(ol)
+            if w == "old":                                                     # câu này là mẩu / bản trùng của câu vùng kia; vùng này có thể thấy tên mà vùng kia không
+                self.rline[reg] = ol
+                if speaker.strip() and not ol["speaker"]: ol["speaker"] = speaker.strip(); self.render(ol)
+                return
+            if w == "new": losers.append(ol); speaker = speaker or ol["speaker"]
         self.seq += 1
         line = {"id": self.seq, "speaker": speaker.strip(), "src": text, "vi": "", "tag": "", "reg": reg}
-        for ol in losers:                                                      # câu cũ là mẩu: bỏ khỏi lịch sử, vùng của nó trỏ sang câu này
-            if ol in self.history: self.history.remove(ol)
-            for k, v in list(self.rline.items()):
-                if v is ol: self.rline[k] = line
+        for ol in losers: self._drop(ol, line)
         if cur in losers: cur = None
         self.rline[reg] = line
         if self.rline[min(self.rline)] is line: self._show_live(line, new=True); return
         line["pending"] = True                                  # vùng trên đang hiện: chỉ ghi lịch sử (trước câu đang hiện), chưa dịch
         self.history.insert(max(0, len(self.history) - 1), line); self._trim(cur)
 
+    def _drop(self, ol, line):
+        """Câu ol chỉ là mẩu của line: bỏ khỏi lịch sử, vùng của nó trỏ sang line."""
+        self.history = [l for l in self.history if l is not ol]
+        for k, v in list(self.rline.items()):
+            if v is ol: self.rline[k] = line
+
+    def _regrown(self, line, n, text):
+        """Câu vừa dài thêm tại chỗ: so lại với câu các vùng chồng nó (mẩu đuôi ở vùng ưu tiên cao không được đè câu đủ)."""
+        cur = self.history[self.pos] if self.history else None; last = self.history[-1] if self.history else None      # last = câu đang có trên overlay
+        for ol in {id(v): v for v in self.rline.values() if v is not line}.values():
+            w = self._overlap_winner(n, line["reg"], ol, text)
+            if w == "new": self._drop(ol, line)
+            elif w == "old": self._drop(line, ol); line = ol; break
+        top = self.rline[min(self.rline)]
+        if top is last and top is line and not top.get("pending"): self._trim(cur if any(l is cur for l in self.history) else line); self.resolve(line)
+        elif top is not last or top.get("pending"):
+            if text == top["src"]: top["pending"] = True                               # chữ vừa đổi -> dịch lại khi hiện
+            self._show_live(top)
+
     @staticmethod
     def _grown(m, n):
         """n = câu m chạy thêm chữ? (đầu câu giống nhau, dài thêm >= 3 ký tự; ít hơn thì coi là OCR lệch)"""
         return len(m) >= 4 and len(n) >= len(m) + 3 and fuzz.ratio(m, n[:len(m)]) >= 92
+
+    @staticmethod
+    def _tail(m, n):
+        """n bắt đầu ở giữa câu m rồi chạy quá đuôi m (chữ đang chạy, 2 vùng đọc lệch nhau vài phần giây) = cùng 1 câu."""
+        p = m.find(n[:10], 1) if len(n) >= 10 else -1
+        return p > 0 and len(m) - p >= 10 and fuzz.ratio(m[p:], n[:len(m) - p]) >= 90
 
     LONGER = 1.2                           # câu dài hơn >= 20% mới thắng câu ưu tiên cao hơn
 
@@ -173,7 +197,8 @@ class App:
         sn, so = (self.index.match(t, self.cfg["fuzzy_threshold"]) if self.cfg["use_subs"] else None for t in (text, ol["src"]))
         if sn and so and sn.src == so.src: return prio
         new_long = len(n) > len(m); short, long_ = (m, n) if new_long else (n, m)
-        if fuzz.partial_ratio(short, long_) < self.cfg["dedupe_ratio"]: return None
+        if fuzz.partial_ratio(short, long_) < self.cfg["dedupe_ratio"]:
+            return ("new" if len(n) > len(m) else "old") if self._tail(m, n) or self._tail(n, m) else None      # nối đuôi nhau: giữ câu thấy nhiều chữ hơn (phần đầu dư có thể chỉ là tên)
         longer, shorter = ("new", "old") if new_long else ("old", "new")
         if len(long_) < len(short) * self.LONGER: return "new" if sn and not so else "old" if so and not sn else prio
         if (so if new_long else sn) and not (sn if new_long else so):

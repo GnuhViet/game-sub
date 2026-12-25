@@ -411,6 +411,23 @@ a.on_text("", FRAG, 0); assert a.ov.src == FRAG
 a.on_text("", FULL, 1); assert a.ov.src == FULL and FRAG not in [l["src"] for l in a.history] and a.rline[0]["src"] == FULL and a.shown == 1
 a.on_text("", "", 0); assert a.ov.src == FULL and not a.cleared        # vùng 1 hết mẩu: câu vùng 2 vẫn hiện
 a.on_text("", "", 1); assert a.cleared and not a.rline
+# chữ đang chạy: vùng 1 chỉ thấy phần đuôi, vùng 2 thấy cả câu -> câu đủ phải thắng dù nó mọc dài tại chỗ (v0.3.5 để mẩu đuôi đè mãi)
+_W = "When the long night finally ended, the keepers of the harbor lit every lantern and waited for the ships to come home.".split(); _at = lambda k, s=0: " ".join(_W[s:k])
+for _k1, _k2 in ((0, 12), (13, 0), (0, 14), (17, 0), (0, 19), (len(_W), 0), (0, len(_W)), (len(_W), 0), (0, len(_W))):
+    a.on_text("", _at(_k1, 9), 0) if _k1 else a.on_text("", _at(_k2), 1)
+    assert a.ov.src.startswith("When the"), (_k1, _k2, a.ov.src)
+assert a.ov.src == _at(len(_W)) and sum("lantern" in l["src"] for l in a.history) == 1, [l["src"] for l in a.history]
+a.on_text("", "", 0); a.on_text("", "", 1); assert a.cleared and not a.rline
+# vùng 2 = tên + dòng đầu, vùng 1 = cả câu từ dòng đầu: vùng 1 thấy nhiều hơn nên thắng, thứ tự nào cũng vậy
+for _o in ((1, 0), (0, 1)):
+    for _rg in _o: a.on_text("", "Lighthouse Keeper " + _at(9) if _rg else _at(len(_W)), _rg)
+    assert a.ov.src == _at(len(_W)), (_o, a.ov.src); a.on_text("", "", 0); a.on_text("", "", 1)
+# chỉ 1 trong 2 vùng thấy tên: câu đang hiện vẫn có tên
+for _s0, _s1 in (("", "Anna"), ("Anna", "")):
+    a.on_text(_s0, _at(9), 0); a.on_text(_s1, _at(9), 1); assert a.ov.speaker.text() == "Anna" and a.ov.src == _at(9); a.on_text("", "", 0); a.on_text("", "", 1)
+# vùng 1 đọc được đuôi trước khi vùng 2 kịp thấy: câu đủ về sau vẫn thay được
+a.on_text("", _at(8), 1); a.on_text("", _at(17, 11), 0); a.on_text("", _at(18), 1); assert a.ov.src == _at(18) and a.rline[0] is a.rline[1], a.ov.src
+a.on_text("", "", 0); a.on_text("", "", 1); assert a.cleared and not a.rline
 a.on_text("", FULL, 1); a.on_text("", FRAG, 0); assert a.ov.src == FULL and a.history[-1]["src"] == FULL and a.history[-2]["src"] != FRAG   # mẩu về sau: bỏ
 a.on_text("", "", 0); a.on_text("", "", 1)
 SAME = "Hello there, my old friend Rover."

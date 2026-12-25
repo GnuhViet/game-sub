@@ -81,8 +81,9 @@ class RapidOcr:
         return out
 
     def read(self, img, sure=False, name_col=None):
-        """Như recognize nhưng tự tách dòng tên nhân vật theo màu -> (tên, [dòng thoại], màu tên | None)."""
-        return split_name(img, self._sure(img, self._items(img)) if sure else self._items(img), name_col)
+        """Như recognize nhưng tự tách dòng tên nhân vật theo màu -> (tên, [dòng thoại], màu tên | None, [khung (x0, y0, x1, y1) từng dòng thoại])."""
+        items = self._items(img); items = self._sure(img, items) if sure else items
+        name, lines, col = split_name(img, items, name_col); return name, lines, col, line_boxes(items)[len(line_boxes(items)) - len(lines):]
 
     def recognize(self, img, sure=False):
         items = self._items(img)
@@ -132,15 +133,27 @@ def text_color(img, boxes):
     if not len(c): return np.zeros(3, np.float32)
     m = np.median(c[v >= np.percentile(v, 90)], axis=0); return m / max(1.0, float(m.max())) * 255
 
+def _rows(items):
+    """Gom khung thành dòng (như _lines) nhưng giữ khung: [[y, [(x, chữ, khung)]]]."""
+    rows = []
+    for it, (y, x, h, t) in sorted(zip(items, _flat(items)), key=lambda p: p[1][:2]):
+        if rows and abs(rows[-1][0] - y) < h * 0.6: rows[-1][1].append((x, t, it[0]))
+        else: rows.append([y, [(x, t, it[0])]])
+    return rows
+
+def line_boxes(items):
+    out = []
+    for _, r in _rows(items):
+        xs, ys = [float(p[0]) for _, _, b in r for p in b], [float(p[1]) for _, _, b in r for p in b]
+        out.append((min(xs), min(ys), max(xs), max(ys)))
+    return out
+
 NAME_DIFF, NAME_LEN = 20, 32         # đo trên game: tên lệch thoại >= 42, các dòng thoại lệch nhau <= 4
 
 def split_name(img, items, name_col=None):
     """Dòng đầu khác màu hẳn các dòng dưới (màu nào cũng được), ngắn, không có dấu kết câu = tên nhân vật.
     Chỉ có 1 dòng (thoại chưa chạy ra): là tên nếu trùng màu tên đã gặp (name_col)."""
-    rows = []
-    for it, (y, x, h, t) in sorted(zip(items, _flat(items)), key=lambda p: p[1][:2]):
-        if rows and abs(rows[-1][0] - y) < h * 0.6: rows[-1][1].append((x, t, it[0]))
-        else: rows.append([y, [(x, t, it[0])]])
+    rows = _rows(items)
     lines = [" ".join(t for _, t, _ in sorted(r, key=lambda p: p[:2])) for _, r in rows]
     if not lines or len(lines[0]) > NAME_LEN or lines[0].rstrip()[-1:] in ".!?…,;:-" or len(lines) == 1 and name_col is None: return "", lines, None
     cols = [text_color(img, [b for _, _, b in r]) for _, r in rows]; far = lambda a, b: float(np.abs(a - b).max())

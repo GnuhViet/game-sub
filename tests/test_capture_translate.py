@@ -261,13 +261,80 @@ def test_garbage_does_not_block():
     assert sure((box(0, 30), "Tight box.", .97)) == ["Tight box."] and sure((box(14, 44), "Eight", .89)) == ["Eight"]
     class Eng:
         name = "rapidocr"
-        def read(self, im, sure=False, name_col=None): return "", (["real line"] if im.max() > 200 else [] if sure else ["DoC"]), None
+        def read(self, im, sure=False, name_col=None): return "", (["real line"] if im.max() > 200 else [] if sure else ["DoC"]), None, []
     r1, r2 = {"x": 0, "y": 60, "w": 200, "h": 40}, {"x": 0, "y": 0, "w": 200, "h": 60}
     cap.grab = lambda sct, r: np.full((r["h"], r["w"], 3), 100 if r is r1 else 240, np.uint8)
     cfg = Config(Path(tempfile.mkdtemp()) / "s.json"); cfg.update(regions=[r1, r2]); w = cap.CaptureWorker(cfg); got = []
     w.text_ready.connect(lambda i, s, t: got.append((i, t)))
     w._scan(None, Eng(), [(0, r1), (1, r2)], {}, True); assert got == [(0, ""), (1, "real line")], got
     got.clear(); w._scan(None, Eng(), [(0, r1)], {}, True); assert got == [(0, "DoC")], got
+
+def test_tail_region():
+    """Vùng 1 chỉ thấy đuôi câu, vùng 2 thấy đủ: vùng 1 im, dù OCR 2 vùng lệch chữ nhau; thứ tự đọc nào cũng vậy. Câu nằm thấp quá vùng 2: vùng 1 nói."""
+    r1, r2 = {"x": 0, "y": 90, "w": 900, "h": 150}, {"x": 40, "y": 0, "w": 800, "h": 140}; row = lambda y, x=200: (x, y, x + 400, y + 26)
+    L = {"cur": [], "n": 0}                                       # các dòng trên màn hình: y tuyệt đối
+    cap.grab = lambda sct, r: np.full((r["h"], r["w"], 3), 50 + 10 * (L["n"] % 15), np.uint8) + (np.uint8(1) if r is r1 else np.uint8(0))
+    class Eng:
+        name = "rapidocr"
+        def read(self, im, sure=False, name_col=None):
+            r = r1 if im[0, 0, 0] % 10 == 1 else r2; ys = [y for y in L["cur"] if r["y"] <= y and y + 26 <= r["y"] + r["h"]]
+            return "", [f"{'xk' if r is r1 else 'line'} {y}" for y in ys], None, [row(y - r["y"], 200 - r["x"]) for y in ys]
+    cfg = Config(Path(tempfile.mkdtemp()) / "s.json"); cfg.update(regions=[r1, r2]); w = cap.CaptureWorker(cfg); st = {}; tracks = {}
+    w.text_ready.connect(lambda i, s, t: st.__setitem__(i, t))
+    def show(*ys): L["cur"] = ys; L["n"] += 1; w._scan(None, Eng(), [(0, r1), (1, r2)], tracks, True); return st.get(0, ""), st.get(1, "")
+    assert show(30, 62, 94) == ("", "line 30 line 62 line 94")               # vùng 1 đọc trước rồi bị rút lại
+    assert show(30, 62, 96) == ("", "line 30 line 62 line 96")               # lần sau: im ngay
+    assert show(94, 126, 158) == ("xk 94 xk 126 xk 158", "line 94")           # vùng 1 mới là vùng thấy đủ
+    assert show(20) == ("", "line 20") and show() == ("", "")
+    assert cap.is_tail([(760, 5, 785, 24)], r1, [row(5), (720, 95, 745, 114)], r2)                 # chữ vụn ở nền không đè câu thoại
+    assert not cap.is_tail([row(5)], r1, [row(5)], dict(r2, y=500)) and not cap.is_tail([row(5)], r1, [(0, 0, 90, 8)], r2)
+
+def test_bad_read_is_rechecked():
+    """Nền động, chữ trắng không đổi, lần đọc đầu bị nền chói làm sai -> đọc lại trong ~1s; đã khớp thì giãn ra. Vùng rỗng không bị đọc liên tục."""
+    import types
+    clk = [0.0]; rng = np.random.default_rng(4); big = np.repeat(np.repeat(rng.integers(0, 140, (4, 80, 3), np.uint8), 20, 0), 20, 1)
+    def grab(sct, r):
+        o = int(clk[0] * 90); im = big[:80, o:o + 400].copy(); im[30:44, 40:300:6] = im[30:44, 41:300:6] = 240; return im
+    real = cap.time; cap.grab = grab; cap.time = types.SimpleNamespace(time=lambda: clk[0] + 100)
+    try:
+        for empty in (False, True):
+            clk[0] = 0.0; at = []
+            class Eng:
+                def recognize(self, im): at.append(round(clk[0], 1)); return [] if empty else ["g@rb1ed w0rds" if len(at) == 1 else "the real line"]
+            cfg = Config(Path(tempfile.mkdtemp()) / "s.json"); cfg.update(stable_ms=150); w = cap.CaptureWorker(cfg); got = []; tracks = {}
+            w.text_ready.connect(lambda i, s, t: got.append((clk[0], t)))
+            while clk[0] < 12: w._scan(None, Eng(), [(0, {"x": 0, "y": 0, "w": 400, "h": 80})], tracks, False); clk[0] += 0.1
+            if empty: assert len(at) <= 6, at
+            else: assert next(u for u, t in got if t == "the real line") - at[0] < 1.3 and len(at) <= 6, at
+    finally: cap.time = real
+
+def test_short_misread_is_retried():
+    """Chữ đang chạy trên nền động, 1 lần OCR hụt mất nửa câu -> không phát bản hụt, đọc lại ngay; câu ngắn hơn thật thì vẫn phát."""
+    import types
+    clk = [0.0]; rng = np.random.default_rng(5); full = "the keepers of the harbor lit every lantern and waited for ships"; n = [0]
+    cap.grab = lambda sct, r: rng.integers(0, 140, (80, 400, 3)).astype(np.uint8)
+    class Eng:
+        def recognize(self, im): n[0] += 1; return [full if n[0] in (1, 3) else "harbor lit ev3ry lantrn" if n[0] == 2 else "No."]
+    real = cap.time; cap.time = types.SimpleNamespace(time=lambda: clk[0] + 100)
+    try:
+        cfg = Config(Path(tempfile.mkdtemp()) / "s.json"); cfg.update(stable_ms=150); w = cap.CaptureWorker(cfg); got = []; tracks = {}
+        w.text_ready.connect(lambda i, s, t: got.append(t))
+        while clk[0] < 5: w._scan(None, Eng(), [(0, {"x": 0, "y": 0, "w": 400, "h": 80})], tracks, False); clk[0] += 0.1
+    finally: cap.time = real
+    assert got[:3] == [full, full, "No."], got
+
+def test_misplaced_name_zone():
+    """Engine tự tách tên: vùng tên khoanh nhầm lên thoại (chữ ngả vàng) không làm mất chữ, không đọc thoại thành tên."""
+    seen = []
+    class Eng:
+        name = "rapidocr"
+        def read(self, im, sure=False, name_col=None): seen.append(im.copy()); return "", ["a warm line"], None, [(20, 20, 380, 46)]
+    r, zone = {"x": 0, "y": 0, "w": 400, "h": 80}, {"x": 100, "y": 10, "w": 200, "h": 50}
+    im = np.full((80, 400, 3), 20, np.uint8); im[22:44, 20:380:6] = im[22:44, 21:380:6] = (255, 240, 180)
+    cap.grab = lambda sct, q: im[q["y"]:q["y"] + q["h"], q["x"]:q["x"] + q["w"]].copy()
+    cfg = Config(Path(tempfile.mkdtemp()) / "s.json"); cfg.update(regions=[r], speaker_region=zone); w = cap.CaptureWorker(cfg); got = []
+    w.text_ready.connect(lambda i, s, t: got.append((s, t))); w._scan(None, Eng(), [(0, r)], {}, True)
+    assert got == [("", "a warm line")] and len(seen) == 1 and (seen[0] == im).all(), got
 
 def test_auto_name_color():
     """Tự tách tên theo màu khác thoại (màu nào cũng được, không cần vùng tên); cùng màu / dòng dài / có dấu kết câu thì giữ nguyên."""
@@ -362,4 +429,4 @@ def test_google_fallback_and_cache():
     assert tr.translate("Same line.") == ("Bản dịch", "google", "") and tr.translate("Same line.") == ("Bản dịch", "google", "") and len(n) == 1
 
 if __name__ == "__main__":
-    test_capture_waits_for_stable_text(); print("PASS capture"); test_capture_skips_same_frame(); print("PASS skip same frame"); test_capture_rereads_slow_typing_tail(); print("PASS typing tail"); test_capture_detects_short_line_swap(); print("PASS short line swap"); test_capture_waits_for_target_app(); print("PASS target app"); test_google_fallback_and_cache(); print("PASS google fallback + cache"); test_streaming_parsers(); print("PASS translate"); test_capture_multi_region_priority(); print("PASS multi region"); test_capture_backoff_on_empty_noise(); print("PASS backoff"); test_capture_overlap_no_yield(); print("PASS overlap no yield"); test_strip_yellow_name(); print("PASS strip name"); test_typing_text(); test_short_line_not_lost(); print("PASS typing text"); test_auto_name_color(); print("PASS auto name color"); test_garbage_does_not_block(); print("PASS garbage does not block"); test_text_gone_on_moving_background(); print("PASS text gone")
+    test_capture_waits_for_stable_text(); print("PASS capture"); test_capture_skips_same_frame(); print("PASS skip same frame"); test_capture_rereads_slow_typing_tail(); print("PASS typing tail"); test_capture_detects_short_line_swap(); print("PASS short line swap"); test_capture_waits_for_target_app(); print("PASS target app"); test_google_fallback_and_cache(); print("PASS google fallback + cache"); test_streaming_parsers(); print("PASS translate"); test_capture_multi_region_priority(); print("PASS multi region"); test_capture_backoff_on_empty_noise(); print("PASS backoff"); test_capture_overlap_no_yield(); print("PASS overlap no yield"); test_strip_yellow_name(); print("PASS strip name"); test_typing_text(); test_short_line_not_lost(); print("PASS typing text"); test_tail_region(); print("PASS tail region"); test_bad_read_is_rechecked(); print("PASS bad read rechecked"); test_short_misread_is_retried(); print("PASS misread retried"); test_misplaced_name_zone(); print("PASS misplaced zone"); test_auto_name_color(); print("PASS auto name color"); test_garbage_does_not_block(); print("PASS garbage does not block"); test_text_gone_on_moving_background(); print("PASS text gone")
