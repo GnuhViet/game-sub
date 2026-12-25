@@ -56,8 +56,9 @@ def strip_name(img, r, zone):
     x1, y1 = min(img.shape[1], zone["x"] + zone["w"] - r["x"]), min(img.shape[0], zone["y"] + zone["h"] - r["y"])
     if x1 - x0 < 8 or y1 - y0 < 8: return img, False
     c = img[y0:y1, x0:x1].astype(np.int16); R, G, B = c[..., 0], c[..., 1], c[..., 2]
-    yellow = (R > 150) & (G > 100) & (R >= G - 10) & (G - B > 50) & (R - B > 80)
-    white = (c.min(axis=2) > 150) & (c.max(axis=2) - c.min(axis=2) < 50)
+    tint = (R + G) // 2 - B                                     # đo trên ảnh game: tên (244,237,180) lệch 42-75, thoại trắng 4-22 (nền vàng hắt vào: tới 43)
+    yellow = (R > 150) & (G > 100) & (R >= G - 10) & (G - B > 50) & (R - B > 80) | (R > 190) & (G > 175) & (R >= G - 10) & (tint > 34)
+    white = (c.min(axis=2) > 150) & (c.max(axis=2) - c.min(axis=2) < 50) & (tint <= 28)
     out = None
     for a, b in _runs((yellow | white).sum(axis=1) >= 2):
         ye, wh = yellow[a:b], int(white[a:b].sum()); n = int(ye.sum()); cols = np.flatnonzero(ye.any(axis=0))
@@ -71,9 +72,9 @@ def strip_name(img, r, zone):
 
 class _Track:
     """Trạng thái phát hiện thay đổi của 1 vùng."""
-    __slots__ = ("prev", "last_ocr", "last_move", "dirty_since", "has_text", "miss", "ink", "ink_ocr", "ink_move", "read_at")
+    __slots__ = ("prev", "last_ocr", "last_move", "dirty_since", "has_text", "miss", "ink", "ink_ocr", "ink_move", "read_at", "name_col")
     def __init__(self):
-        self.prev = self.last_ocr = self.ink = self.ink_ocr = None
+        self.prev = self.last_ocr = self.ink = self.ink_ocr = self.name_col = None
         self.last_move = self.dirty_since = self.ink_move = self.read_at = 0; self.has_text = False; self.miss = 0
 
 class CaptureWorker(QThread):
@@ -96,10 +97,14 @@ class CaptureWorker(QThread):
         except Exception as ex:
             self.error.emit(tr("ocr.couldnt_start_ocr_eng_e", eng=self.cfg["ocr_engine"], e=ex)); return None
 
-    def _ocr(self, eng, img, sure=False):
+    def _ocr(self, eng, img, sure=False, t=None):
+        """-> (tên nhân vật tự tách theo màu, thoại); t = _Track của vùng thoại, None = chỉ đọc chữ."""
         s = float(self.cfg["ocr_scale"] or 1)
         if abs(s - 1) > 0.01: img = ocr._resize(img, s)
-        return join_lines(eng.recognize(img, sure=True) if sure and getattr(eng, "name", "") == "rapidocr" else eng.recognize(img))
+        if t is None or not hasattr(eng, "read"): return "", join_lines(eng.recognize(img))
+        name, lines, col = eng.read(img, sure, t.name_col)
+        if col is not None: t.name_col = col
+        return name, join_lines(lines)
 
     def _name_shown(self, sct, sr, regs):
         """Vùng tên đè lên vùng thoại thì có lúc chứa thoại: chỉ coi là tên khi là chữ vàng. Vùng tên nằm riêng: luôn là tên."""
@@ -121,15 +126,15 @@ class CaptureWorker(QThread):
             if r.get("yield", True) and any(not overlaps(u, r) for u in busy): continue     # vùng trên (không chồng) đang có thoại -> chỉ theo dõi
             still = ms(t.last_move) >= st_ms                                # cả ảnh đứng yên
             ink_still = (ik is not None or t.ink_ocr is not None) and ms(t.ink_move) >= st_ms      # nền động: chữ trắng đứng yên, hoặc vừa biến mất (đọc lại ngay để nhả vùng dưới)
-            # nền động không bao giờ đứng yên -> vẫn OCR sau 1 lúc; OCR ra rỗng thì giãn dần 2s -> 4s -> 8s
-            stuck = t.dirty_since and ms(t.dirty_since) >= max(2000, 3 * st_ms) * 2 ** min(t.miss, 2)
+            # nền động không bao giờ đứng yên -> vẫn OCR sau 1 lúc; OCR ra rỗng thì giãn dần 1s -> 2s -> 4s -> 8s
+            stuck = t.dirty_since and ms(t.dirty_since) >= max(1000, 3 * st_ms) * 2 ** min(t.miss, 3)
             if t.has_text and same and not still: stuck = ink_still = ms(t.read_at) >= SOFT_MS      # chỉ nền đổi, chữ vẫn thế
             if force or (dirty and (still or ink_still or stuck)):
                 t.last_ocr, t.ink_ocr, t.dirty_since, t.read_at = sig, ik, 0, now
                 sr = self.cfg["speaker_region"]; im, named = strip_name(img, r, sr)
-                text = self._ocr(eng, im, sure=len(regs) > 1); t.has_text = has_text(text)
+                auto, text = self._ocr(eng, im, len(regs) > 1, t); t.has_text = has_text(text)
                 t.miss = 0 if t.has_text or still else t.miss + 1
-                spk = self._ocr(eng, grab(sct, sr)) if t.has_text and sr and (named or i == regs[0][0] and self._name_shown(sct, sr, regs)) else ""
+                spk = auto or self._ocr(eng, grab(sct, sr))[1] if auto or t.has_text and sr and (named or i == regs[0][0] and self._name_shown(sct, sr, regs)) else ""
                 self.text_ready.emit(i, spk, text)               # đọc lúc chữ chưa chạy hết cũng phát: câu đủ sẽ thay câu dở (App._grown)
             if t.has_text: busy.append(r)
 

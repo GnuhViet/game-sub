@@ -261,13 +261,31 @@ def test_garbage_does_not_block():
     assert sure((box(0, 30), "Tight box.", .97)) == ["Tight box."] and sure((box(14, 44), "Eight", .89)) == ["Eight"]
     class Eng:
         name = "rapidocr"
-        def recognize(self, im, sure=False): return (["real line"] if im.max() > 200 else [] if sure else ["DoC"])
+        def read(self, im, sure=False, name_col=None): return "", (["real line"] if im.max() > 200 else [] if sure else ["DoC"]), None
     r1, r2 = {"x": 0, "y": 60, "w": 200, "h": 40}, {"x": 0, "y": 0, "w": 200, "h": 60}
     cap.grab = lambda sct, r: np.full((r["h"], r["w"], 3), 100 if r is r1 else 240, np.uint8)
     cfg = Config(Path(tempfile.mkdtemp()) / "s.json"); cfg.update(regions=[r1, r2]); w = cap.CaptureWorker(cfg); got = []
     w.text_ready.connect(lambda i, s, t: got.append((i, t)))
     w._scan(None, Eng(), [(0, r1), (1, r2)], {}, True); assert got == [(0, ""), (1, "real line")], got
     got.clear(); w._scan(None, Eng(), [(0, r1)], {}, True); assert got == [(0, "DoC")], got
+
+def test_auto_name_color():
+    """Tự tách tên theo màu khác thoại (màu nào cũng được, không cần vùng tên); cùng màu / dòng dài / có dấu kết câu thì giữ nguyên."""
+    from PIL import Image, ImageDraw, ImageFont
+    from gamesub.ocr import split_name
+    font = ImageFont.load_default(size=24); W = (238, 232, 222)
+    def go(rows, last=None):
+        im = Image.new("RGB", (600, 40 * len(rows) + 10), (20, 30, 50)); d = ImageDraw.Draw(im); items = []
+        for i, (t, c) in enumerate(rows):
+            y = 5 + 40 * i; d.text((100, y), t, c, font=font); x1 = 100 + d.textlength(t, font=font); items.append(([[100, y], [x1, y], [x1, y + 32], [100, y + 32]], t, .98))
+        return split_name(np.array(im), items, last)
+    talk = [("When I recited my oath, I", W), ("dreamed of the sea.", W)]
+    for col in ((244, 237, 180), (255, 205, 60), (120, 200, 255), (140, 240, 150), (255, 130, 130)):
+        name, lines, c = go([("Anna", col)] + talk); assert name == "Anna" and len(lines) == 2, col
+        assert go([("Rover", col)], c)[:2] == ("Rover", []) and go([("Rover", col)])[:2] == ("", ["Rover"])      # chỉ mới hiện tên
+        assert go([("Hello there", W)], c)[:2] == ("", ["Hello there"])
+    assert go([("Hello there", W)] + talk)[0] == "" and go([("Wait!", (244, 237, 180))] + talk)[0] == "" and go([])[:2] == ("", [])
+    assert go([("A long yellow line that is clearly speech", (244, 237, 180))] + talk)[0] == ""
 
 def test_text_gone_on_moving_background():
     """Chữ biến mất trên nền động: báo trống ngay (~stable_ms), không đợi 2s."""
@@ -288,7 +306,7 @@ def test_text_gone_on_moving_background():
     gone = [at for at, t in got if not t]; assert got[0][1] == "old line" and gone and gone[0] < 1.5, got
 
 def test_capture_backoff_on_empty_noise():
-    """Nền động (không bao giờ đứng yên), OCR ra rỗng: OCR thưa dần 2s -> 4s -> 8s thay vì mỗi 2s."""
+    """Nền động (không bao giờ đứng yên), OCR ra rỗng: OCR thưa dần 1s -> 2s -> 4s -> 8s thay vì mỗi 1s."""
     import types
     clock = [0.0]; rng = np.random.default_rng(1)
     cap.grab = lambda sct, r: rng.integers(0, 255, (40, 200, 3), dtype=np.uint8)
@@ -301,7 +319,7 @@ def test_capture_backoff_on_empty_noise():
         w = cap.CaptureWorker(cfg); tracks = {}; regs = cap.active_regions(cfg)
         while clock[0] <= 15: w._scan(None, Eng(), regs, tracks, False); clock[0] += 0.25
     finally: cap.time = real
-    assert Eng.calls == 3, Eng.calls             # ~2s, ~6s, ~14s
+    assert Eng.calls == 3, Eng.calls             # ~1.3s, ~3.5s, ~7.8s (lần sau: ~16s)
 
 class FakeResp:
     def __init__(self, lines, status=200, js=None): self.lines, self.status_code, self._js, self.text = lines, status, js, ""
@@ -344,4 +362,4 @@ def test_google_fallback_and_cache():
     assert tr.translate("Same line.") == ("Bản dịch", "google", "") and tr.translate("Same line.") == ("Bản dịch", "google", "") and len(n) == 1
 
 if __name__ == "__main__":
-    test_capture_waits_for_stable_text(); print("PASS capture"); test_capture_skips_same_frame(); print("PASS skip same frame"); test_capture_rereads_slow_typing_tail(); print("PASS typing tail"); test_capture_detects_short_line_swap(); print("PASS short line swap"); test_capture_waits_for_target_app(); print("PASS target app"); test_google_fallback_and_cache(); print("PASS google fallback + cache"); test_streaming_parsers(); print("PASS translate"); test_capture_multi_region_priority(); print("PASS multi region"); test_capture_backoff_on_empty_noise(); print("PASS backoff"); test_capture_overlap_no_yield(); print("PASS overlap no yield"); test_strip_yellow_name(); print("PASS strip name"); test_typing_text(); test_short_line_not_lost(); print("PASS typing text"); test_garbage_does_not_block(); print("PASS garbage does not block"); test_text_gone_on_moving_background(); print("PASS text gone")
+    test_capture_waits_for_stable_text(); print("PASS capture"); test_capture_skips_same_frame(); print("PASS skip same frame"); test_capture_rereads_slow_typing_tail(); print("PASS typing tail"); test_capture_detects_short_line_swap(); print("PASS short line swap"); test_capture_waits_for_target_app(); print("PASS target app"); test_google_fallback_and_cache(); print("PASS google fallback + cache"); test_streaming_parsers(); print("PASS translate"); test_capture_multi_region_priority(); print("PASS multi region"); test_capture_backoff_on_empty_noise(); print("PASS backoff"); test_capture_overlap_no_yield(); print("PASS overlap no yield"); test_strip_yellow_name(); print("PASS strip name"); test_typing_text(); test_short_line_not_lost(); print("PASS typing text"); test_auto_name_color(); print("PASS auto name color"); test_garbage_does_not_block(); print("PASS garbage does not block"); test_text_gone_on_moving_background(); print("PASS text gone")

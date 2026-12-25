@@ -80,15 +80,21 @@ class RapidOcr:
             out.append((min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys), t))
         return out
 
+    def read(self, img, sure=False, name_col=None):
+        """Như recognize nhưng tự tách dòng tên nhân vật theo màu -> (tên, [dòng thoại], màu tên | None)."""
+        return split_name(img, self._sure(img, self._items(img)) if sure else self._items(img), name_col)
+
     def recognize(self, img, sure=False):
-        """sure = bỏ chữ rác: nửa dòng bị mép trên / dưới của vùng cắt ngang, và cả vùng nếu không dòng nào đọc chắc
-        (mũi tên ▼, hoa văn). Đo trên ảnh game: chữ thật 0.89-1.0, rác 0.62-0.84."""
         items = self._items(img)
-        if sure:
-            H = img.shape[0]; cut = lambda b: min(p[1] for p in b) <= 1 or max(p[1] for p in b) >= H - 1
-            items = [i for i in items if not (i[2] < 0.9 and cut(i[0]))]
-            if not any(s >= 0.8 for _, _, s in items): return []
-        return _lines([(float(np.mean([p[1] for p in b])), float(min(p[0] for p in b)), float(np.ptp([p[1] for p in b]) or 1), t) for b, t, _ in items])
+        return _lines(_flat(self._sure(img, items) if sure else items))
+
+    @staticmethod
+    def _sure(img, items):
+        """Bỏ chữ rác: nửa dòng bị mép trên / dưới của vùng cắt ngang, và cả vùng nếu không dòng nào đọc chắc
+        (mũi tên ▼, hoa văn). Đo trên ảnh game: chữ thật 0.89-1.0, rác 0.62-0.84."""
+        H = img.shape[0]; cut = lambda b: min(p[1] for p in b) <= 1 or max(p[1] for p in b) >= H - 1
+        items = [i for i in items if not (i[2] < 0.9 and cut(i[0]))]
+        return items if any(s >= 0.8 for _, _, s in items) else []
 
 class TesseractOcr:
     name = "tesseract"
@@ -111,6 +117,37 @@ class TesseractOcr:
             k = (d["block_num"][i], d["par_num"][i], d["line_num"][i]); x, y, w, h = d["left"][i], d["top"][i], d["width"][i], d["height"][i]
             a = ln.setdefault(k, [x, y, x + w, y + h, []]); a[0], a[1], a[2], a[3] = min(a[0], x), min(a[1], y), max(a[2], x + w), max(a[3], y + h); a[4].append(t)
         return [(x0, y0, x1 - x0, y1 - y0, " ".join(ts)) for x0, y0, x1, y1, ts in ln.values()]
+
+def _flat(items):
+    """[(khung 4 điểm, chữ, điểm)] -> [(y_center, x_left, height, text)]."""
+    return [(float(np.mean([p[1] for p in b])), float(min(p[0] for p in b)), float(np.ptp([p[1] for p in b]) or 1), t) for b, t, _ in items]
+
+def text_color(img, boxes):
+    """Màu chữ (đã chuẩn hóa độ sáng) của 1 dòng = trung vị 10% điểm sáng nhất trong các khung."""
+    px = []
+    for b in boxes:
+        xs, ys = [p[0] for p in b], [p[1] for p in b]
+        px.append(img[max(0, int(min(ys))):int(max(ys)) + 1, max(0, int(min(xs))):int(max(xs)) + 1].reshape(-1, 3))
+    c = np.concatenate(px).astype(np.float32); v = c.sum(axis=1)
+    if not len(c): return np.zeros(3, np.float32)
+    m = np.median(c[v >= np.percentile(v, 90)], axis=0); return m / max(1.0, float(m.max())) * 255
+
+NAME_DIFF, NAME_LEN = 20, 32         # đo trên game: tên lệch thoại >= 42, các dòng thoại lệch nhau <= 4
+
+def split_name(img, items, name_col=None):
+    """Dòng đầu khác màu hẳn các dòng dưới (màu nào cũng được), ngắn, không có dấu kết câu = tên nhân vật.
+    Chỉ có 1 dòng (thoại chưa chạy ra): là tên nếu trùng màu tên đã gặp (name_col)."""
+    rows = []
+    for it, (y, x, h, t) in sorted(zip(items, _flat(items)), key=lambda p: p[1][:2]):
+        if rows and abs(rows[-1][0] - y) < h * 0.6: rows[-1][1].append((x, t, it[0]))
+        else: rows.append([y, [(x, t, it[0])]])
+    lines = [" ".join(t for _, t, _ in sorted(r, key=lambda p: p[:2])) for _, r in rows]
+    if not lines or len(lines[0]) > NAME_LEN or lines[0].rstrip()[-1:] in ".!?…,;:-" or len(lines) == 1 and name_col is None: return "", lines, None
+    cols = [text_color(img, [b for _, _, b in r]) for _, r in rows]; far = lambda a, b: float(np.abs(a - b).max())
+    if len(lines) == 1: return (lines[0], [], cols[0]) if far(cols[0], name_col) < NAME_DIFF / 2 and np.ptp(cols[0]) > NAME_DIFF else ("", lines, None)
+    m = np.median(cols[1:], axis=0)
+    if far(cols[0], m) > NAME_DIFF and max(far(c, m) for c in cols[1:]) < NAME_DIFF / 2 * 1.5: return lines[0], lines[1:], cols[0]
+    return "", lines, None
 
 def _lines(boxes):
     """Gom box (y_center, x_left, height, text) thành dòng."""

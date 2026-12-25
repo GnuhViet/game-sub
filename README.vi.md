@@ -60,7 +60,7 @@ Bấm **Cập nhật**: app tải bản mới, kiểm tra SHA256, tự tắt, th
 
 Đổi hotkey: Cài đặt → Hotkey, bấm vào ô rồi nhấn tổ hợp phím mới. Rê chuột vào overlay để hiện toolbar: kéo phần nền để di chuyển,
 kéo góc phải dưới để đổi cỡ, nút Lịch sử mở bảng 200 câu gần nhất (tự xuống dòng, tìm, chép, bấm vào từ để tra). Overlay hẹp không đủ chỗ thì các nút còn lại nằm trong menu ☰.
-Chỉ chạy được 1 Game Sub cùng lúc. Có thể chọn thêm **vùng tên nhân vật**: tên chữ vàng nằm trong vùng thoại sẽ được tách khỏi câu.
+Chỉ chạy được 1 Game Sub cùng lúc. Có thể chọn thêm **vùng tên nhân vật**: tên chữ vàng nằm trong vùng thoại sẽ được tách khỏi câu. Dùng RapidOCR thì dòng tên phía trên thoại được tự nhận theo màu (màu nào khác màu thoại cũng được), không bắt buộc khoanh vùng này.
 
 ## Cách dịch
 ```
