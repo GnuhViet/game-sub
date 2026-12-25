@@ -96,10 +96,10 @@ class CaptureWorker(QThread):
         except Exception as ex:
             self.error.emit(tr("ocr.couldnt_start_ocr_eng_e", eng=self.cfg["ocr_engine"], e=ex)); return None
 
-    def _ocr(self, eng, img):
+    def _ocr(self, eng, img, sure=False):
         s = float(self.cfg["ocr_scale"] or 1)
         if abs(s - 1) > 0.01: img = ocr._resize(img, s)
-        return join_lines(eng.recognize(img))
+        return join_lines(eng.recognize(img, sure=True) if sure and getattr(eng, "name", "") == "rapidocr" else eng.recognize(img))
 
     def _name_shown(self, sct, sr, regs):
         """Vùng tên đè lên vùng thoại thì có lúc chứa thoại: chỉ coi là tên khi là chữ vàng. Vùng tên nằm riêng: luôn là tên."""
@@ -112,21 +112,22 @@ class CaptureWorker(QThread):
             t = tracks.setdefault((i, r["x"], r["y"], r["w"], r["h"]), _Track())
             img = grab(sct, r); sig = signature(img); ik = ink(img); now = time.time(); ms = lambda since: (now - since) * 1000
             if changed(sig, t.prev, thr): t.last_move = now                # so với khung ngay trước: còn đang chạy chữ?
-            if not same_ink(ik, t.ink): t.ink_move = now
+            if not (same_ink(ik, t.ink) or ik is None and t.ink is None): t.ink_move = now
             t.prev, t.ink = sig, ik
             # so với khung đã OCR: nền nhấp nháy rồi về y cũ -> khỏi OCR lại; chữ đổi dù ít -> OCR lại
             dirty = changed(sig, t.last_ocr, thr); same = same_ink(ik, t.ink_ocr)
             if not dirty: t.dirty_since = 0
             elif not t.dirty_since: t.dirty_since = now
             if r.get("yield", True) and any(not overlaps(u, r) for u in busy): continue     # vùng trên (không chồng) đang có thoại -> chỉ theo dõi
-            still, ink_still = ms(t.last_move) >= st_ms, ik is not None and ms(t.ink_move) >= st_ms      # cả ảnh đứng yên / chữ trắng đứng yên trên nền động
+            still = ms(t.last_move) >= st_ms                                # cả ảnh đứng yên
+            ink_still = (ik is not None or t.ink_ocr is not None) and ms(t.ink_move) >= st_ms      # nền động: chữ trắng đứng yên, hoặc vừa biến mất (đọc lại ngay để nhả vùng dưới)
             # nền động không bao giờ đứng yên -> vẫn OCR sau 1 lúc; OCR ra rỗng thì giãn dần 2s -> 4s -> 8s
             stuck = t.dirty_since and ms(t.dirty_since) >= max(2000, 3 * st_ms) * 2 ** min(t.miss, 2)
             if t.has_text and same and not still: stuck = ink_still = ms(t.read_at) >= SOFT_MS      # chỉ nền đổi, chữ vẫn thế
             if force or (dirty and (still or ink_still or stuck)):
                 t.last_ocr, t.ink_ocr, t.dirty_since, t.read_at = sig, ik, 0, now
                 sr = self.cfg["speaker_region"]; im, named = strip_name(img, r, sr)
-                text = self._ocr(eng, im); t.has_text = has_text(text)
+                text = self._ocr(eng, im, sure=len(regs) > 1); t.has_text = has_text(text)
                 t.miss = 0 if t.has_text or still else t.miss + 1
                 spk = self._ocr(eng, grab(sct, sr)) if t.has_text and sr and (named or i == regs[0][0] and self._name_shown(sct, sr, regs)) else ""
                 self.text_ready.emit(i, spk, text)               # đọc lúc chữ chưa chạy hết cũng phát: câu đủ sẽ thay câu dở (App._grown)

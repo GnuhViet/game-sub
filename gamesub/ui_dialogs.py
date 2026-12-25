@@ -142,7 +142,7 @@ class SettingsDialog(QDialog):
         s = self._spin(f, "line_gap", "settings.appearance.line_gap", 0, 40); s.valueChanged.connect(lambda v: self._live("line_gap", v))
         self._tip(f, s, "settings.appearance.tip.extra_space_between_source")
         s = self._spin(f, "text_outline", "settings.appearance.text_outline", 0, 4); s.valueChanged.connect(lambda v: self._live("text_outline", v))
-        self._check(f, "show_speaker", "settings.appearance.show_speaker")
+        c = self._check(f, "show_speaker", "settings.appearance.show_speaker"); c.toggled.connect(self.spk_show.setChecked); self.spk_show.toggled.connect(c.setChecked)
         f = self._group(tab, "settings.appearance.group.frame_colors")
         c = self._check(f, "show_frame", "settings.appearance.show_frame"); c.toggled.connect(lambda on: self._live("show_frame", on))
         sl = QSlider(Qt.Horizontal); sl.setRange(0, 95); sl.setValue(round((1 - float(cfg["opacity"])) * 100))
@@ -211,6 +211,7 @@ class SettingsDialog(QDialog):
         hb = QHBoxLayout(); hb.addWidget(up); hb.addWidget(dn); hb.addWidget(rm); hb.addStretch(1); hb.addWidget(self.btn_edit_regions); g.addRow(hb)
         self.spk_lbl = QLabel(); self.spk_del = QPushButton(tr("settings.ocr.regions.delete")); self.spk_del.clicked.connect(lambda: (self._reg_read(), setattr(self, "spk_region", None), self._reg_fill(self.reg_tbl.currentRow())))
         hb = QHBoxLayout(); hb.addWidget(self.spk_lbl, 1); hb.addWidget(self.spk_del); g.addRow(tr("regions.speaker_area"), hb)
+        self.spk_show = QCheckBox(tr("settings.appearance.show_speaker")); self.spk_show.setChecked(bool(self.cfg["show_speaker"])); g.addRow("", self.spk_show)   # cùng 1 cài đặt với ô ở tab Giao diện
         self.btn_snap = QPushButton(tr("settings.ocr.save_current_region_image_for")); self.btn_show = QPushButton(tr("settings.ocr.show_selected_areas"))
         self.btn_show.setToolTip("<p>" + tr("settings.ocr.outline_dialogue_and_speaker_name") + "</p>")
         hb2 = QHBoxLayout(); hb2.addWidget(self.btn_show); hb2.addWidget(self.btn_snap, 1); g.addRow(hb2)

@@ -288,6 +288,8 @@ a.on_action("clickthrough"); assert not a.ov.passthrough_wanted() and not a.ct_a
 
 # 10) xem vùng đang chọn: bật / bấm lại tắt / tự tắt
 a.cfg["regions"] = []; a.cfg["speaker_region"] = None; a.on_action("show_region"); assert not a.flash
+_d = SettingsDialog(a.cfg); _s0 = a.cfg["show_speaker"]; _d.spk_show.setChecked(not _s0); assert _d.w["show_speaker"][1]() == (not _s0)      # ô cạnh vùng tên = ô ở tab Giao diện
+_d.w["show_speaker"][0].setChecked(_s0); assert _d.spk_show.isChecked() == _s0; _d.deleteLater()
 a.cfg["regions"] = [{"x": 10, "y": 40, "w": 300, "h": 60}]; a.cfg["speaker_region"] = {"x": 10, "y": 10, "w": 100, "h": 15}
 a.on_action("show_region"); assert len(a.flash) == 2 and all(w.isVisible() for w in a.flash)
 a.on_action("show_region"); assert not a.flash

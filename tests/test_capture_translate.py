@@ -249,6 +249,44 @@ def test_typing_text():
             assert first - ts[-1] < 0.9 and all(full.startswith(x) and App._grown(norm(x), norm(full)) for x in part), (moving, got, ts[-1], n)
     finally: cap.time = real
 
+def test_garbage_does_not_block():
+    """Vùng 1 chỉ có mũi tên / nửa dòng chữ bị cắt -> coi như trống, vùng 2 vẫn được đọc. 1 vùng thì giữ nguyên chữ đọc được."""
+    from gamesub.ocr import RapidOcr
+    box = lambda y0, y1: [[0, y0], [90, y0], [90, y1], [0, y1]]
+    e = RapidOcr.__new__(RapidOcr); rows = []; e._items = lambda im: list(rows); im = np.zeros((90, 100, 3), np.uint8)
+    def sure(*r): rows[:] = r; return e.recognize(im, sure=True)
+    assert sure((box(0, 56), "DoC", .78)) == [] and sure((box(0, 14), "Iieveidskeuiui.", .84)) == []
+    assert e.recognize(im) == ["Iieveidskeuiui."]
+    assert sure((box(14, 44), "They snuck out", .99), (box(81, 90), "Line", .67)) == ["They snuck out"]
+    assert sure((box(0, 30), "Tight box.", .97)) == ["Tight box."] and sure((box(14, 44), "Eight", .89)) == ["Eight"]
+    class Eng:
+        name = "rapidocr"
+        def recognize(self, im, sure=False): return (["real line"] if im.max() > 200 else [] if sure else ["DoC"])
+    r1, r2 = {"x": 0, "y": 60, "w": 200, "h": 40}, {"x": 0, "y": 0, "w": 200, "h": 60}
+    cap.grab = lambda sct, r: np.full((r["h"], r["w"], 3), 100 if r is r1 else 240, np.uint8)
+    cfg = Config(Path(tempfile.mkdtemp()) / "s.json"); cfg.update(regions=[r1, r2]); w = cap.CaptureWorker(cfg); got = []
+    w.text_ready.connect(lambda i, s, t: got.append((i, t)))
+    w._scan(None, Eng(), [(0, r1), (1, r2)], {}, True); assert got == [(0, ""), (1, "real line")], got
+    got.clear(); w._scan(None, Eng(), [(0, r1)], {}, True); assert got == [(0, "DoC")], got
+
+def test_text_gone_on_moving_background():
+    """Chữ biến mất trên nền động: báo trống ngay (~stable_ms), không đợi 2s."""
+    import types
+    clk = [0.0]; rng = np.random.default_rng(2); big = np.repeat(np.repeat(rng.integers(0, 140, (4, 60, 3), np.uint8), 20, 0), 20, 1)
+    def grab(sct, r):
+        o = int(clk[0] * 90); im = big[:80, o:o + 400].copy()
+        if clk[0] < 1: im[30:44, 40:300:6] = im[30:44, 41:300:6] = 240
+        return im
+    class Eng:
+        def recognize(self, im): return ["old line"] if im.max() > 200 else []
+    real = cap.time; cap.grab = grab; cap.time = types.SimpleNamespace(time=lambda: clk[0] + 100)
+    try:
+        cfg = Config(Path(tempfile.mkdtemp()) / "s.json"); cfg.update(stable_ms=150); w = cap.CaptureWorker(cfg); got = []; tracks = {}
+        w.text_ready.connect(lambda i, s, t: got.append((clk[0], t)))
+        while clk[0] < 3: w._scan(None, Eng(), [(0, {"x": 0, "y": 0, "w": 400, "h": 80})], tracks, False); clk[0] += 0.1
+    finally: cap.time = real
+    gone = [at for at, t in got if not t]; assert got[0][1] == "old line" and gone and gone[0] < 1.5, got
+
 def test_capture_backoff_on_empty_noise():
     """Nền động (không bao giờ đứng yên), OCR ra rỗng: OCR thưa dần 2s -> 4s -> 8s thay vì mỗi 2s."""
     import types
@@ -306,4 +344,4 @@ def test_google_fallback_and_cache():
     assert tr.translate("Same line.") == ("Bản dịch", "google", "") and tr.translate("Same line.") == ("Bản dịch", "google", "") and len(n) == 1
 
 if __name__ == "__main__":
-    test_capture_waits_for_stable_text(); print("PASS capture"); test_capture_skips_same_frame(); print("PASS skip same frame"); test_capture_rereads_slow_typing_tail(); print("PASS typing tail"); test_capture_detects_short_line_swap(); print("PASS short line swap"); test_capture_waits_for_target_app(); print("PASS target app"); test_google_fallback_and_cache(); print("PASS google fallback + cache"); test_streaming_parsers(); print("PASS translate"); test_capture_multi_region_priority(); print("PASS multi region"); test_capture_backoff_on_empty_noise(); print("PASS backoff"); test_capture_overlap_no_yield(); print("PASS overlap no yield"); test_strip_yellow_name(); print("PASS strip name"); test_typing_text(); test_short_line_not_lost(); print("PASS typing text")
+    test_capture_waits_for_stable_text(); print("PASS capture"); test_capture_skips_same_frame(); print("PASS skip same frame"); test_capture_rereads_slow_typing_tail(); print("PASS typing tail"); test_capture_detects_short_line_swap(); print("PASS short line swap"); test_capture_waits_for_target_app(); print("PASS target app"); test_google_fallback_and_cache(); print("PASS google fallback + cache"); test_streaming_parsers(); print("PASS translate"); test_capture_multi_region_priority(); print("PASS multi region"); test_capture_backoff_on_empty_noise(); print("PASS backoff"); test_capture_overlap_no_yield(); print("PASS overlap no yield"); test_strip_yellow_name(); print("PASS strip name"); test_typing_text(); test_short_line_not_lost(); print("PASS typing text"); test_garbage_does_not_block(); print("PASS garbage does not block"); test_text_gone_on_moving_background(); print("PASS text gone")

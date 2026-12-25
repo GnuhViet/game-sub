@@ -70,19 +70,25 @@ class RapidOcr:
         bgr = np.ascontiguousarray(img[:, :, ::-1])
         if self.new:
             o = self.eng(bgr)
-            return list(zip(o.boxes, o.txts)) if o.txts is not None else []
-        res, _ = self.eng(bgr); return [(b, t) for b, t, _ in (res or [])]
+            return list(zip(o.boxes, o.txts, o.scores)) if o.txts is not None else []
+        res, _ = self.eng(bgr); return [(b, t, float(s)) for b, t, s in (res or [])]
 
     def boxes(self, img):
         out = []
-        for b, t in self._items(img):
+        for b, t, _ in self._items(img):
             xs, ys = [float(p[0]) for p in b], [float(p[1]) for p in b]
             out.append((min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys), t))
         return out
 
-    def recognize(self, img):
+    def recognize(self, img, sure=False):
+        """sure = bỏ chữ rác: nửa dòng bị mép trên / dưới của vùng cắt ngang, và cả vùng nếu không dòng nào đọc chắc
+        (mũi tên ▼, hoa văn). Đo trên ảnh game: chữ thật 0.89-1.0, rác 0.62-0.84."""
         items = self._items(img)
-        return _lines([(float(np.mean([p[1] for p in b])), float(min(p[0] for p in b)), float(np.ptp([p[1] for p in b]) or 1), t) for b, t in items])
+        if sure:
+            H = img.shape[0]; cut = lambda b: min(p[1] for p in b) <= 1 or max(p[1] for p in b) >= H - 1
+            items = [i for i in items if not (i[2] < 0.9 and cut(i[0]))]
+            if not any(s >= 0.8 for _, _, s in items): return []
+        return _lines([(float(np.mean([p[1] for p in b])), float(min(p[0] for p in b)), float(np.ptp([p[1] for p in b]) or 1), t) for b, t, _ in items])
 
 class TesseractOcr:
     name = "tesseract"
